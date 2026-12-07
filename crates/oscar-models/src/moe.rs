@@ -228,8 +228,8 @@ pub(crate) fn load_moe_with_shared<R: Seek + Read>(
     ct: &mut Content<'_, R>, prefix: &str, dispatch_ordinal: usize, device: &Device, hidden_size: usize,
     num_experts_per_tok: usize,
 ) -> Result<RoutedLayer> {
-    // Q4_K so the decode gate rides the quantised matvec; softmax top-k is robust to its small perturbations.
-    let router = Router::softmax(ct, prefix, device, num_experts_per_tok, Some(GgmlDType::Q4K))?;
+    // Q6_K, the finest format the decode gate's quantised matvec takes: the top-k is sensitive to the gate's error.
+    let router = Router::softmax(ct, prefix, device, num_experts_per_tok, Some(GgmlDType::Q6K))?;
     let silu = ExpertActivation::Silu;
     let mut layer = RoutedLayer::load(ct, prefix, dispatch_ordinal, device, router, silu, Some(silu))?;
     let gate = ct.tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), device)?.dequantize(device)?;

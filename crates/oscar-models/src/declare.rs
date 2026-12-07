@@ -163,6 +163,7 @@ pub(crate) fn build(m: &Meta<'_>, d: Decl<impl Fn(usize) -> LayerAttention>) -> 
             key_len: d.key_len.map_or_else(|| header("attention.key_length"), |n| n as u64),
             value_len: d.value_len.map_or_else(|| header("attention.value_length"), |n| n as u64),
             kv_lora_rank: d.kv_lora_rank.map(|n| n as u64),
+            index: None,
         },
         experts: ExpertDecl { count: header("expert_count"), per_token: d.per_token as u64 },
         recurrent: d.recurrent.map(|(config, overrides)| RecurrentDecl {

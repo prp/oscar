@@ -49,14 +49,14 @@ pub fn chosen_width() -> Option<RecordedWidth> {
     WIDEST.get().copied().flatten()
 }
 
-/// The widest recorded width whose launch plan (`solve`) reads each paged layer once: past one token batch, only while
-/// the smallest offloading bank's own slots (whole segments less the sealed stacks) exceed a layer's experts and the
-/// executing waves' pins, the partition the launch runs.
+/// The widest recorded width whose launch plan (`solve`) holds a paged layer whole: the smallest offloading bank's
+/// own slots (whole segments less the sealed stacks) exceed a layer's experts and the executing wave's pins. Where no
+/// width's plan does, the widest that solves, as every chunk reads each paged layer once.
 pub fn widest_width(
     stats: &ModelLayoutStats, regions: &[(usize, u64)], solve: impl Fn(RecordedWidth) -> Option<MemPlan>,
 ) -> Option<RecordedWidth> {
     let e = stats.num_experts;
-    let once = |r: &RecordedWidth, plan: MemPlan| {
+    let holds = |plan: MemPlan| {
         let sealed = plan.block_count - plan.carrier_layers;
         let classes = stats.expert_classes();
         let paged = classes.iter().filter(|c| c.split(sealed).1 > 0);
@@ -65,10 +65,11 @@ pub fn widest_width(
         let own = own.min();
         let width = crate::pool::policy::prefill_batch(e as u32, own.unwrap_or(0).min(u32::MAX as usize) as u32);
         let pinned = crate::pool::policy::PREFILL_CB_WAVES * if width == 0 { e } else { width as usize };
-        r.width <= crate::pool::policy::PREFILL_BATCH_TOKENS as usize || own.is_none_or(|own| own > e + pinned)
+        own.is_none_or(|own| own > e + pinned)
     };
     let widths = regions.iter().map(|&(width, region)| RecordedWidth { width, region });
-    let chosen = widths.filter(|r| solve(*r).is_some_and(|plan| once(r, plan))).max_by_key(|r| r.width);
+    let solved = widths.filter_map(|r| Some((holds(solve(r)?), r)));
+    let chosen = solved.max_by_key(|&(holds, r)| (holds, r.width)).map(|(_, r)| r);
     let said = chosen.map_or("none solved".to_string(), |r| format!("{} tokens", r.width));
     crate::detail!(target: "oscar::planner", "widest prefill width {said}");
     chosen
@@ -834,7 +835,7 @@ pub(crate) mod tests {
         };
         // 1.8 GB of region leaves three carriers 80 slots each: 240 own, under a layer's 512 and a wave's pins.
         let regions = [(1024usize, 600u64 << 20), (2048, 900 << 20), (4096, 1843 << 20)];
-        assert_eq!(widest(&routed(48, 512, 108 << 20), 5, &regions), Some(2048), "no width holds a layer: one batch");
+        assert_eq!(widest(&routed(48, 512, 108 << 20), 5, &regions), Some(4096), "no width holds a layer: the widest");
         // An all-paged pool of 60 layers holds a layer at every width; a region past the budget is no width.
         assert_eq!(widest(&paged, 1, &regions), Some(4096));
         assert_eq!(widest(&paged, 1, &[(4096, 1843 << 20), (8192, 60 << 30)]), Some(4096));

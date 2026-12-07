@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use mistralrs_core::set_global_sample_trace;
 use oscar_models::moe::set_global_moe_dispatcher;
 
-use crate::config::KvCharge;
+use crate::config::{watchdog_floor_bytes, KvCharge};
 use crate::engine::dispatcher::OffloadDispatcher;
 use crate::machine::{Bounds, GB};
 use crate::plan::{self, MemPlan, ModelLayoutStats};
@@ -60,7 +60,7 @@ pub fn install_offload_dispatcher_from_env(gguf_paths: &[PathBuf]) -> Option<Arc
     // Beside the dense weights, mapped, not wired, for the census to climb under; the tail re-takes it at the record.
     let largest =
         objc2_metal::MTLCreateSystemDefaultDevice().map_or(usize::MAX, |d| oscar_offload::region::largest_bytes(&d));
-    let bytes = plan::stage_one_region_bytes(&stats, &machine, budget, crate::config::watchdog_floor_bytes())
+    let bytes = plan::stage_one_region_bytes(&stats, &machine, budget, watchdog_floor_bytes())
         .unwrap_or_else(|e| crate::memory::refuse(format_args!("{e}")));
     let bytes = (bytes as usize).min(largest);
     crate::detail!(target: "oscar::loader",
@@ -174,15 +174,16 @@ pub fn stage_stats() -> Option<&'static ModelLayoutStats> {
 
 /// The plan solved once from the record; the KV block pool reads it as the engine builds it, the rest sized here.
 pub fn stage_two() {
-    let Some(stage) = STAGE_ONE.get() else {
-        return;
-    };
+    let Some(stage) = STAGE_ONE.get() else { return };
     // The chunk and the region first, from the record alone, so the region is re-taken before the plan is solved.
-    let at =
-        |r| plan::PlanInputs::at(stage.budget as f64 / GB, crate::config::charge(), Some(r), plan::segment_slots());
+    let told = stage.budget as f64 / GB;
+    let at = |r| plan::PlanInputs::at(told, crate::config::charge(), Some(r), plan::segment_slots());
     let solve = |r| plan::solve_under_limits(&stage.stats, at(r), stage.machine).ok().map(|(p, _)| p);
-    let _ = plan::WIDEST
-        .set(crate::load::census::prefill_regions().and_then(|r| plan::widest_width(&stage.stats, &r, solve)));
+    let widest = crate::load::census::prefill_regions().and_then(|r| plan::widest_width(&stage.stats, &r, solve));
+    // What whole segments leave of the budget, where the machine hosts it, joins the region in whole MB for decode.
+    let room = |p: &MemPlan| stage.machine.map_or(i64::MAX, |m| p.room_for(&m, watchdog_floor_bytes()).0).max(0) as u64;
+    let spare = |p: MemPlan| p.mem_budget_bytes.saturating_sub(p.total_allocated_bytes()).min(room(&p)) >> 20 << 20;
+    let _ = plan::WIDEST.set(widest.map(|r| plan::RecordedWidth { region: r.region + solve(r).map_or(0, spare), ..r }));
     crate::plan::chunks::install();
     // The plan at the told budget under the machine as the load found it, with the line naming the limit that held it.
     let at = plan::PlanInputs::live(crate::config::params().budget_gb, crate::config::charge());
@@ -196,7 +197,7 @@ pub fn stage_two() {
         mistralrs_core::paged_attention::set_plan_ctx_limit(x as usize, y as usize);
     }
     crate::memory::crossing::install(&stage.stats, &plan, stage.budget);
-    let ceilings = plan::PoolCeilings::solve(&stage.stats, &plan, stage.budget as f64 / GB);
+    let ceilings = plan::PoolCeilings::solve(&stage.stats, &plan, told);
     plan::install_pool_ceilings(ceilings);
     if let Some(pool) = crate::gpu::state_pool::installed() {
         if let Err(e) = pool.launch(plan.sequence_state_slots as usize) {
@@ -207,10 +208,8 @@ pub fn stage_two() {
         crate::kv_store::set_staging_bytes(plan.store_staging_bytes);
     }
     crate::detail!(target: "oscar::planner",
-        "ceilings at told {:.2} GB - expert pool {} slots/layer, KV index {} blocks",
-        stage.budget as f64 / GB,
-        ceilings.hot_budget,
-        ceilings.kv_index_blocks,
+        "ceilings at told {told:.2} GB - expert pool {} slots/layer, KV index {} blocks",
+        ceilings.hot_budget, ceilings.kv_index_blocks,
     );
     // The launch's report, said once, where the budget is decided.
     crate::load::report::launch_report(stage.budget, &plan, budget_line.as_deref());

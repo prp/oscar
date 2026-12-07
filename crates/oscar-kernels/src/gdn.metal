@@ -165,6 +165,7 @@ template <int BK, int BV>
     constant float &eps [[buffer(11)]], constant int &sigmoid_gate [[buffer(12)]],
     constant int &Hv [[buffer(13)]], constant int &z_stride_bt [[buffer(14)]],
     constant int &z_stride_g [[buffer(15)]], constant int &z_vpg [[buffer(16)]],
+    constant int &out_vpg [[buffer(17)]],
     uint2 tgpig [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
   const int bh = tgpig.y;
@@ -177,7 +178,6 @@ template <int BK, int BV>
   const device float *k_bh = k + bh * seq_len * BK;
   const device float *v_bh = v + bh * seq_len * v_dim;
   device float *state_bh = state + bh * BK * v_dim;
-  device float *out_bh = output + bh * seq_len * v_dim;
 
   float s[BK];
   for (int j = 0; j < BK; j++) {
@@ -194,6 +194,7 @@ template <int BK, int BV>
     const int b = bh / Hv;
     const int h = bh % Hv;
     const int z_row = b * z_stride_bt + (h / z_vpg) * z_stride_g + (h % z_vpg) * BV;
+    device float *out_row = output + (b * Hv + (h % out_vpg) * (Hv / out_vpg) + h / out_vpg) * BV;
     // Written out, not `norm_gate_row`: the driver's compiler lowers that call differently here and the bits move.
     const int per_thread = BV / 32;
     float y_vals[GDN_L2NORM_MAX_PER_THREAD];
@@ -215,7 +216,7 @@ template <int BK, int BV>
       const float normed = y_vals[i] * w_vals[i] * factor;
       const float sig_z = 1.0f / (1.0f + exp(-z_vals[i]));
       const float gate_z = sigmoid_gate != 0 ? sig_z : z_vals[i] * sig_z;
-      out_bh[j] = normed * gate_z;
+      out_row[j] = normed * gate_z;
     }
   }
 }
@@ -498,7 +499,8 @@ typedef decltype(gdn_prep_kernel<true>) gdn_prep_t;
 template [[host_name("gdn_prep_conv")]] [[kernel]] gdn_prep_t gdn_prep_kernel<true>;
 template [[host_name("gdn_prep")]] [[kernel]] gdn_prep_t gdn_prep_kernel<false>;
 
-// One simdgroup per (b, t, h) row, V/32 elements a lane (V a multiple of 32, ≤ 512); y and out (B, S, Hv, V).
+// One simdgroup per (b, t, h) row, V/32 elements a lane (V a multiple of 32, ≤ 512); y and out (B, S, Hv, V), head
+// h's row written at (h % out_vpg, h / out_vpg), the file's v-per-group order (out_vpg = 1 writes it in place).
 
 [[kernel]] void gdn_norm_gate_kernel(
     const device float *y [[buffer(0)]],
@@ -514,6 +516,7 @@ template [[host_name("gdn_prep")]] [[kernel]] gdn_prep_t gdn_prep_kernel<false>;
     constant int &z_stride_bt [[buffer(10)]],
     constant int &z_stride_g [[buffer(11)]],
     constant int &z_vpg [[buffer(12)]],
+    constant int &out_vpg [[buffer(13)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint tiisg [[thread_index_in_simdgroup]]) {
   const int t = (int)tgpig.x;
@@ -525,7 +528,8 @@ template [[host_name("gdn_prep")]] [[kernel]] gdn_prep_t gdn_prep_kernel<false>;
   const int row_offset = ((b * S + t) * Hv + h) * V;
   // z is (B, S, G, z_vpg·V), head h at (h / z_vpg, (h % z_vpg)·V); z_vpg = 1 is a contiguous (B, S, Hv, V).
   const int z_row = (b * S + t) * z_stride_bt + (h / z_vpg) * z_stride_g + (h % z_vpg) * V;
-  norm_gate_row(y + row_offset, z + z_row, w, out + row_offset, V, eps, sigmoid_gate, tiisg);
+  const int out_offset = ((b * S + t) * Hv + (h % out_vpg) * (Hv / out_vpg) + h / out_vpg) * V;
+  norm_gate_row(y + row_offset, z + z_row, w, out + out_offset, V, eps, sigmoid_gate, tiisg);
 }
 
 // y (B,H,S,D), the attention's bf16 widened exactly, times sigmoid(gate), as F32 (B,S,H·D) for o_proj.

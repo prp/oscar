@@ -55,17 +55,14 @@ pub struct WaveReport {
 /// What a prefill forward reports as it runs, from the engine lane only.
 #[derive(Debug)]
 pub enum PrefillEvent {
+    /// A forward's start and its token count.
     Dispatch {
         t0: std::time::Instant,
+        tokens: u64,
     },
     Router {
         router_ns: u64,
         readback_ns: u64,
-    },
-    /// The wave schedule's build time and the forward's token count.
-    Schedule {
-        ns: u64,
-        tokens: u64,
     },
     /// The previous phase's wanted experts, and how many the pool still holds.
     Survival {

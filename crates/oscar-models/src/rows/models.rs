@@ -28,6 +28,52 @@ const K3_OVERLAY: &[&[Rule]] = &[&[
     ("output.weight", Q6),
 ]];
 
+// Qwen3.8-Flash-Next 180B: hybrid GDN/GQA layers under 4-stream hyper-connections, its n-gram table never resident.
+const QWEN38_FLASH_NEXT: ModelDef = ModelDef {
+    preset: ModelPreset::Qwen38FlashNext,
+    family_dir: "Qwen3.8-Flash-Next-GGUF",
+    parameters: 126,
+    least_gb: 6.75,
+    production_variant: "expertsQ3im",
+    conversion: Conversion {
+        source_repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
+        source_select: "Q8_0",
+        imatrix: Some(("unsloth/Qwen3.8-Flash-Next-GGUF", "imatrix_unsloth.gguf_file")),
+        derived: &[DRAFT_HEAD],
+        transform: Transform::Rewrite {
+            // Unruled, as shipped: `ffn_down_shexp`, which the dense Q8_0 path reads, and the 320-wide `hc_*` mixers.
+            rules: &[
+                QWEN_DENSE,
+                &[
+                    ("ffn_gate_exps.weight", Q3),
+                    ("ffn_up_exps.weight", Q3),
+                    // No k-quant holds 640-wide rows; Q5_0 sits above the vendor's own down tier for Q3 gate/up.
+                    ("ffn_down_exps.weight", Q5_0),
+                    ("ssm_alpha.weight", Q4),
+                    ("ssm_beta.weight", Q4),
+                ],
+            ],
+        },
+    },
+    tok_repo: "Qwen/Qwen3.8-Flash-Next",
+    // The published template, rewritten for minijinja token for token; tool calls parse as `parse_qwen_xml_function`.
+    chat_template: include_str!("../../assets/qwen38_flash_next_chat_template.jinja"),
+    // The drafter pays where decode waits on reads: its controller decides; lookahead tables miss the four-stream mix.
+    params: &[
+        ("OSCAR_DRAFT", "self"),
+        ("OSCAR_DRAFT_K", "2"),
+        ("OSCAR_IO_THREADS", "4"),
+        ("OSCAR_ORACLE", "recency"),
+        ("OSCAR_LOOKAHEAD", "none"),
+    ],
+    // KV only on the 12 full-attention layers plus fixed GDN/PLE state: the plan affords real traffic's p99 of 130k.
+    serve_sequence: (131072, 16384),
+    // Both rows are the card's (its min_p 0 and repetition 1.0 are unset).
+    sampling_thinking: Some(vendor(1.0, Some(20), 0.95, Some(0.0))),
+    sampling_non_thinking: Some(QWEN_NON_THINKING),
+    default_system: Some(QWEN_IDENTITY),
+};
+
 // Kimi K3: the demonstration row (i-quant experts, dense-G overlay).
 const KIMI_K3: ModelDef = ModelDef {
     preset: ModelPreset::KimiK3,
@@ -352,49 +398,35 @@ pub(super) const MODELS: &[ModelDef] = &[
         sampling_non_thinking: None,
         default_system: None,
     },
-    // Qwen3.8-Flash-Next 180B: hybrid GDN/GQA layers under 4-stream hyper-connections, its n-gram table never resident.
+    QWEN38_FLASH_NEXT,
+    // Qwen4-35B-A3B: Flash-Next's architecture at 40 layers, three weight pairs shipped merged; its MTP block not loaded.
     ModelDef {
-        preset: ModelPreset::Qwen38FlashNext,
-        family_dir: "Qwen3.8-Flash-Next-GGUF",
-        parameters: 178,
-        least_gb: 6.75,
-        production_variant: "expertsQ3im",
+        preset: ModelPreset::Qwen4A3B,
+        family_dir: "Qwen4-35B-A3B-GGUF",
+        parameters: 36,
+        least_gb: 4.25,
+        production_variant: "expertsQ4im",
         conversion: Conversion {
-            source_repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
-            source_select: "Q8_0",
-            imatrix: Some(("unsloth/Qwen3.8-Flash-Next-GGUF", "imatrix_unsloth.gguf_file")),
-            derived: &[DRAFT_HEAD],
+            source_repo: "unsloth/Qwen4-35B-A3B-GGUF",
+            imatrix: Some(("unsloth/Qwen4-35B-A3B-GGUF", "imatrix_unsloth.gguf_file")),
             transform: Transform::Rewrite {
-                // Unruled, as shipped: `ffn_down_shexp`, which the dense Q8_0 path reads, and the 320-wide `hc_*` mixers.
+                // The 512-wide rows take a k-quant; the merged pairs take the higher of their two rules.
                 rules: &[
                     QWEN_DENSE,
                     &[
-                        ("ffn_gate_exps.weight", Q3),
-                        ("ffn_up_exps.weight", Q3),
-                        // No k-quant holds 640-wide rows; Q5_0 sits above the vendor's own down tier for Q3 gate/up.
-                        ("ffn_down_exps.weight", Q5_0),
-                        ("ssm_alpha.weight", Q4),
-                        ("ssm_beta.weight", Q4),
+                        ("ffn_gate_exps.weight", Q4),
+                        ("ffn_up_exps.weight", Q4),
+                        ("ffn_down_exps.weight", Q4),
+                        ("attn_qkv_gate.weight", Q4_MORE6),
+                        ("ssm_beta_alpha.weight", Q4),
                     ],
                 ],
             },
+            ..QWEN38_FLASH_NEXT.conversion
         },
-        tok_repo: "Qwen/Qwen3.8-Flash-Next",
-        // The published template, rewritten for minijinja token for token; tool calls parse as `parse_qwen_xml_function`.
-        chat_template: include_str!("../../assets/qwen38_flash_next_chat_template.jinja"),
-        // The drafter pays where decode waits on reads: its controller decides; lookahead tables miss the four-stream mix.
-        params: &[
-            ("OSCAR_DRAFT", "self"),
-            ("OSCAR_DRAFT_K", "2"),
-            ("OSCAR_IO_THREADS", "4"),
-            ("OSCAR_ORACLE", "recency"),
-            ("OSCAR_LOOKAHEAD", "none"),
-        ],
-        // KV only on the 12 full-attention layers plus fixed GDN/PLE state: the plan affords real traffic's p99 of 130k.
-        serve_sequence: (131072, 16384),
-        // Both rows are the card's (its min_p 0 and repetition 1.0 are unset).
-        sampling_thinking: Some(vendor(1.0, Some(20), 0.95, Some(0.0))),
-        sampling_non_thinking: Some(QWEN_NON_THINKING),
-        default_system: Some(QWEN_IDENTITY),
+        tok_repo: "Qwen/Qwen4-35B-A3B",
+        // The published compatibility template less its `generation` tags; an unset effort takes its default.
+        chat_template: include_str!("../../assets/qwen4_chat_template.jinja"),
+        ..QWEN38_FLASH_NEXT
     },
 ];

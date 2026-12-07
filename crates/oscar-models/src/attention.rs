@@ -13,6 +13,7 @@ use mistralrs_core::layers::{MatMul, QRmsNorm, Qwen3VLRotaryEmbedding, RotaryEmb
 use mistralrs_core::paged_attention::{block_size, cache_dtype};
 use mistralrs_core::text_models_inputs_processor::PagedAttentionInputMetadata;
 use mistralrs_quant::QuantMethod;
+use oscar_kernels::paged::Index;
 
 /// `attn_k_b` or `attn_v_b`: the GGUF's Q8_0 `(H, N, K)`, the batched matvec's layout, kept quantized on Metal.
 pub struct AbsorbedProj {
@@ -345,6 +346,76 @@ pub struct FullAttentionLayer {
     pub head_dim: usize,
     pub rot_dim: usize,
     pub sdpa_params: SdpaParams,
+    pub index: Option<Indexer>,
+}
+
+/// Sparse attention's index of a layer: its key projection's rows then its query projection's, its norms' gammas and
+/// the rotation back to a block's first member (the cos and sin of `ratio - 1` positions).
+pub struct Indexer {
+    proj: Tensor,
+    k_gamma: Tensor,
+    q_gamma: Tensor,
+    back: Tensor,
+    shape: Index,
+}
+
+impl Indexer {
+    /// `None` where the file gives this layer no index.
+    fn load<R: std::io::Seek + std::io::Read>(
+        ct: &mut Content<'_, R>, prefix: &str, device: &Device, p: &GdnProps, rope: &Qwen3VLRotaryEmbedding,
+    ) -> Result<Option<Self>> {
+        let Some(shape) = p.index.filter(|_| ct.tensor_info(&format!("{prefix}.indexer.k_proj.weight")).is_ok()) else {
+            return Ok(None);
+        };
+        let mut gamma = |name| crate::load::f32_dequant(ct, &format!("{prefix}.indexer.{name}.weight"), device);
+        let (k_gamma, q_gamma) = (gamma("k_norm")?, gamma("q_norm")?);
+        let (cos, sin) =
+            rope.compute_cos_sin(&Tensor::full((shape.ratio - 1) as i64, (3, 1, 1), device)?, DType::F32)?;
+        let back = Tensor::cat(&[cos.reshape((1, ()))?, sin.reshape((1, ()))?], 0)?;
+        let back = back.to_device(&Device::Cpu)?.to_device_kept(device)?;
+        let mut host = |name| {
+            ct.tensor(&format!("{prefix}.indexer.{name}.weight"), &Device::Cpu)?
+                .dequantize(&Device::Cpu)?
+                .to_dtype(DType::F32)
+        };
+        let proj = Tensor::cat(&[host("k_proj")?, host("q_proj")?], 0)?.to_device_kept(device)?;
+        Ok(Some(Self { proj, k_gamma, q_gamma, back, shape }))
+    }
+
+    /// The rows' keys pooled into their blocks' slots, `kv_width` K and V elements a token before them; a decode
+    /// past the dense depth also gets each row's kept cells.
+    fn keep(
+        &self, x: &Tensor, cos_sin: &(Tensor, Tensor), k_addrs: &Tensor, meta: &PagedAttentionInputMetadata,
+        kv_width: usize,
+    ) -> Result<Option<(Index, Tensor)>> {
+        let (b, s, _) = x.dims3()?;
+        let dev = x.device().location();
+        let (Some(tables), Some(lens), Some(visible), Some(slots)) = (
+            meta.block_tables.as_ref().and_then(|t| t.get(&dev)),
+            meta.context_lens.as_ref().and_then(|t| t.get(&dev)),
+            meta.max_context_len,
+            meta.slot_mappings.get(&dev),
+        ) else {
+            candle_core::bail!("sparse attention: a step without block tables");
+        };
+        let index = Index { side: kv_width * block_size() * cache_dtype().size_in_bytes(), ..self.shape };
+        let rows = x.reshape((b * s, ()))?;
+        let (cos, sin) = (cos_sin.0.reshape((b * s, ()))?, cos_sin.1.reshape((b * s, ()))?);
+        // A decode row's key and queries in one launch; a prompt's rows need the keys alone.
+        let raw = match (b * s, s) {
+            (1, _) => oscar_kernels::metal_router_gemv_f32(&self.proj, &rows)?,
+            (_, 1) => rows.matmul(&self.proj.t()?)?,
+            _ => rows.matmul(&self.proj.narrow(0, 0, index.len)?.t()?)?,
+        };
+        let slots = slots.flatten_all()?;
+        index.pool(&raw, &self.k_gamma, (&cos, &sin), &self.back, k_addrs, block_size(), &slots, lens, s)?;
+        if s > 1 || visible <= index.dense() {
+            return Ok(None);
+        }
+        let q = raw.narrow(1, index.len, index.heads * index.len)?.contiguous()?;
+        let cells = index.select(&q, &self.q_gamma, (&cos, &sin), k_addrs, block_size(), tables, lens, visible)?;
+        Ok(Some((index, cells)))
+    }
 }
 
 impl FullAttentionLayer {
@@ -405,9 +476,15 @@ impl FullAttentionLayer {
 
         // BF16 (F32 at head_dim 256 needs 48 KB of threadgroup memory, over Metal's 32 KB); the scope frees the copies.
         let ((key_cache, value_cache), input_metadata) = metadata;
+        let kv_width = 2 * self.num_kv_heads * self.head_dim;
+        let kept = match &self.index {
+            Some(index) => index.keep(x, cos_sin, &key_cache, input_metadata, kv_width)?,
+            None => None,
+        };
         let y = {
             let (q, k, v) = (q.to_dtype(DType::BF16)?, k.to_dtype(DType::BF16)?, v.to_dtype(DType::BF16)?);
-            paged_attention(&q, &k, &v, (&key_cache, &value_cache), input_metadata, &self.sdpa_params)?
+            let pools = (&key_cache, &value_cache);
+            paged_attention(&q, &k, &v, pools, input_metadata, &self.sdpa_params, kept.as_ref())?
         };
         // At decode one kernel gates the attention's bf16.
         let y = if seq_len == 1 {
@@ -462,8 +539,10 @@ pub fn load_gated_attention_layer<R: std::io::Seek + std::io::Read>(
         QRmsNorm::new_with_dtype(scale, p.rms_norm_eps, dtype, device)
     };
     let (q_norm, k_norm) = (norm("attn_q_norm")?, norm("attn_k_norm")?);
+    let index = Indexer::load(ct, prefix, device, p, &rotary_emb)?;
 
     Ok(FullAttentionLayer {
+        index,
         q_proj,
         k_proj,
         v_proj,
@@ -488,9 +567,10 @@ pub fn load_gated_attention_layer<R: std::io::Seek + std::io::Read>(
 /// Attention over the block pool for prompt and decode: this call's K/V written into their blocks, then the paged
 /// kernel over the block tables with each query row's visible-key count; a single sequence of 256+ rows gathers its
 /// context and runs the contiguous SDPA instead. `q`, `k`, `v` `(b, heads, seq, hd)`; out `(b * seq, heads, hd)`.
+/// With `kept`, a decode row past the index's dense depth attends to its kept cells alone, gathered for the SDPA.
 pub fn paged_attention(
     q: &Tensor, k: &Tensor, v: &Tensor, (k_addrs, v_addrs): (&Tensor, &Tensor), meta: &PagedAttentionInputMetadata,
-    p: &SdpaParams,
+    p: &SdpaParams, kept: Option<&(Index, Tensor)>,
 ) -> Result<Tensor> {
     let (b, heads, seq_len, head_size) = q.dims4()?;
     let kv_heads = k.dim(1)?;
@@ -548,16 +628,28 @@ pub fn paged_attention(
         let out = candle_nn::ops::sdpa(q, &k_g, &v_g, None, true, p.softmax_scale, softcap)?;
         return out.transpose(1, 2)?.contiguous()?.reshape((b * seq_len, heads, head_size));
     }
-    oscar_kernels::paged::paged_attention(
-        &rows(q, heads)?,
-        k_addrs,
-        v_addrs,
-        kv_heads,
-        block_size,
-        tables,
-        lens,
-        visible,
-        p.softmax_scale,
-        softcap,
-    )
+    let attend = |q: &Tensor, tables: &Tensor, lens: &Tensor, visible: usize, cells: Option<&Tensor>| {
+        let q = rows(q, heads)?;
+        oscar_kernels::paged::paged_attention(
+            &q,
+            k_addrs,
+            v_addrs,
+            kv_heads,
+            block_size,
+            tables,
+            lens,
+            visible,
+            p.softmax_scale,
+            softcap,
+            cells,
+        )
+    };
+    let Some((index, cells)) = kept else { return attend(q, tables, lens, visible, None) };
+    // A row past the dense depth attends to its kept cells, another to its whole context.
+    let lens_host = if b == 1 { vec![visible as u32] } else { lens.to_vec1()? };
+    let out = lens_host.iter().enumerate().map(|(i, &len)| {
+        let listed = (len as usize > index.dense()).then(|| cells.narrow(0, i, 1)).transpose()?;
+        attend(&q.narrow(0, i, 1)?, &tables.narrow(0, i, 1)?, &lens.narrow(0, i, 1)?, len as usize, listed.as_ref())
+    });
+    Tensor::cat(&out.collect::<Result<Vec<_>>>()?, 0)
 }

@@ -125,10 +125,13 @@ fn tool_turns_render_the_published_form_and_a_call_renders_back_as_the_model_wro
         "<tool_response>def main(): ...</tool_response>",
     ];
     let qwen_counts = [("<tool_response>", 2), ("<|im_start|>user", 3)];
+    // Each result a `tool` turn of its own, after the effort line every prompt opens with.
+    let qwen4_counts = [("<|im_start|>tool\n", 2), ("<|im_start|>user", 2), ("Reasoning effort is set to high.", 1)];
     for (preset, has, counts, tail) in [
         // Two responses share a user turn through `loop.previtem`/`loop.nextitem`, the one minijinja construct to pin.
         (ModelPreset::Qwen3CoderNext, &qwen[..], &qwen_counts[..], "<|im_start|>assistant\n"),
         (ModelPreset::Qwen38FlashNext, &qwen, &qwen_counts, "<|im_start|>assistant\n<think>\n"),
+        (ModelPreset::Qwen4A3B, &qwen, &qwen4_counts, "<|im_start|>assistant\n<think>"),
         // The form `parse_glm_tool_call` reads, strings raw and the rest JSON; two results share an observation block.
         (ModelPreset::Glm53Flash, &glm, &[("<|observation|>", 1), ("<tool_response>", 2)], "<|assistant|><think>"),
     ] {
@@ -166,6 +169,7 @@ fn tool_turns_render_the_published_form_and_a_call_renders_back_as_the_model_wro
         (ModelPreset::Qwen397B, qwen_xml),
         (ModelPreset::Qwen35B, qwen_xml),
         (ModelPreset::Qwen38FlashNext, qwen_xml),
+        (ModelPreset::Qwen4A3B, qwen_xml),
         (ModelPreset::Qwen3CoderNext, qwen_xml),
         (ModelPreset::Glm52, glm),
         (ModelPreset::Glm53Flash, glm),

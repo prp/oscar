@@ -3,11 +3,11 @@ Subject: [mistral.rs] external-gguf-architectures
   The registry an out-of-crate architecture joins through, and reading the metadata and tensors it needs — including the shards OSCAR pages itself rather than letting the loader map.
 
 Applies to: 962112d18ea5729fe7acaae5085ce54c2fb66dab
-Files: 8
+Files: 9
 
 ---
 diff --git c/mistralrs-core/src/gguf/mod.rs w/mistralrs-core/src/gguf/mod.rs
-index 229041a8..ad79d7a7 100644
+index 229041a8..4ebbd3ff 100644
 --- c/mistralrs-core/src/gguf/mod.rs
 +++ w/mistralrs-core/src/gguf/mod.rs
 @@ -5,8 +5,10 @@ use strum::EnumString;
@@ -42,7 +42,7 @@ index 229041a8..ad79d7a7 100644
  }
  
  // Wraps from_str() for some convenience:
-@@ -42,3 +55,346 @@ impl GGUFArchitecture {
+@@ -42,3 +55,352 @@ impl GGUFArchitecture {
              .map_err(anyhow::Error::msg)
      }
  }
@@ -179,6 +179,8 @@ index 229041a8..ad79d7a7 100644
 +    pub key_len: u64,
 +    pub value_len: u64,
 +    pub kv_lora_rank: Option<u64>,
++    /// Sparse attention's index beside each KV layer's rows: (key length, tokens a key).
++    pub index: Option<(u64, u64)>,
 +}
 +
 +#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -260,11 +262,12 @@ index 229041a8..ad79d7a7 100644
 +        };
 +        self.trunk()
 +            .filter_map(|l| match l.attention {
-+                LayerAttention::Kv { heads } => Some(heads),
++                LayerAttention::Kv { heads } => {
++                    Some(heads * width + self.attention.index.map_or(0, |(len, ratio)| len / ratio))
++                }
 +                LayerAttention::Recurrent => None,
 +            })
 +            .sum::<u64>()
-+            .saturating_mul(width)
 +            .saturating_mul(bytes_per_element)
 +    }
 +
@@ -331,6 +334,9 @@ index 229041a8..ad79d7a7 100644
 +    }
 +    fn v_head_dim(&self) -> usize {
 +        ArchDeclaration::v_head_dim(self) as usize
++    }
++    fn kv_index(&self) -> Option<(usize, usize)> {
++        self.attention.index.map(|(len, ratio)| (len as usize, ratio as usize))
 +    }
 +    fn kv_cache_layout(&self) -> crate::paged_attention::KvCacheLayout {
 +        match self.attention.kv_lora_rank {
@@ -963,3 +969,24 @@ index 11082ef1..b1f034eb 100644
                      || x == UQFF_RESIDUAL_SAFETENSORS
              });
              let safetensors = listing
+diff --git c/mistralrs-core/src/pipeline/macros.rs w/mistralrs-core/src/pipeline/macros.rs
+index f9aff4ed..e0fba16a 100644
+--- c/mistralrs-core/src/pipeline/macros.rs
++++ w/mistralrs-core/src/pipeline/macros.rs
+@@ -517,9 +517,13 @@ macro_rules! get_paths_gguf {
+             None
+         };
+ 
+-        let tokenizer_filename = if $this.model_id.is_some() && dir_list.contains(&"tokenizer.json".to_string()) {
+-            info!("Loading `tokenizer.json` at `{}`", this_model_id);
+-            $crate::api_get_file!(api, "tokenizer.json", model_id)
++        // Qwen4 keeps its `tokenizer.json` in a folder beside its reference tokenizer.
++        let tokenizer_json = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
++            .into_iter()
++            .find(|f| $this.model_id.is_some() && dir_list.iter().any(|d| d == f));
++        let tokenizer_filename = if let Some(file) = tokenizer_json {
++            info!("Loading `{file}` at `{}`", this_model_id);
++            $crate::api_get_file!(api, file, model_id)
+         } else {
+             PathBuf::from_str("")?
+         };

@@ -71,9 +71,13 @@ pub enum ModelPreset {
     /// experts top-10 plus a shared, a paged ~51 GB n-gram table).
     #[value(name = "qwen3.8-flash-next")]
     Qwen38FlashNext,
+    /// Qwen4-35B-A3B expertsQ4im (~40 GB, 40 hybrid layers, 256 experts top-8
+    /// plus a shared, a paged ~20 GB n-gram table).
+    #[value(name = "qwen4-35b-a3b")]
+    Qwen4A3B,
 }
 
-/// Qwen's own system identity, which its four models' vendor service sends.
+/// Qwen's own system identity, which its models' vendor service sends.
 const QWEN_IDENTITY: &str =
     "You are Qwen, a large language model developed by Alibaba Cloud. You are a helpful assistant.";
 

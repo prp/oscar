@@ -243,7 +243,7 @@ pub fn kept_router_gate<R: std::io::Seek + std::io::Read>(
         let host = Device::Cpu;
         let dense = ct.tensor(&name, &host)?.dequantize(&host)?;
         match requant_to {
-            // Q4_K needs n%4==0, k%256==0, which hold at every router shape here.
+            // The matvec's shapes (n%4==0, k%256==0) hold at every router here.
             Some(t) => QMatMul::from_qtensor(candle_core::quantized::QTensor::quantize_onto(&dense, t, device)?)?,
             None => QMatMul::Tensor(dense.to_device_kept(device)?),
         }
@@ -260,7 +260,7 @@ pub fn kept_router_gate<R: std::io::Seek + std::io::Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{assert_bitwise, fill};
+    use crate::test_support::{assert_bitwise, fill, host};
     use candle_core::D;
 
     /// `[routed, shared, x, g, residual]`, 4096 rows of width `d`: a per-row rounding event shows once in many rows.
@@ -319,6 +319,40 @@ mod tests {
             assert_bitwise(&folded.stream, &plain.stream, &format!("d={d} stream"))?;
             let normed = folded.normed.expect("the fold writes the normed input");
             assert_bitwise(&normed, &candle_nn::ops::rms_norm(&plain.stream, &w, 1e-6)?, &format!("d={d} normed"))?;
+        }
+        Ok(())
+    }
+
+    /// The rows kernel against the chain on Metal, bit for bit over the rows its experts own: in place where the down
+    /// tiles are F32 (the other rows untouched), as halves at a GEMM width, at an `n` no threadgroup divides.
+    #[test]
+    fn the_rows_kernel_keeps_the_chains_bits() -> Result<()> {
+        use oscar_kernels::{moe_activate, ExpertActivation as A, ExpertRow};
+        let dev = oscar_offload::pools::test_device()?;
+        let (topk, n, experts) = (8usize, 200usize, 16usize);
+        let acts = [A::Silu, A::SiluClamp { limit: 10.0 }, A::SituGlu { beta_gate: 4.0, beta_up: 25.0 }];
+        for (tokens, act) in [8usize, 1024].into_iter().flat_map(|t| acts.map(|a| (t, a))) {
+            let rows = tokens * topk;
+            // Magnitudes from 0.03 to 80, so both caps and the clamp bind on some.
+            let spread = |seed| {
+                let v = fill(rows * n, seed).into_iter().enumerate().map(|(i, v)| v * [0.01, 1.0, 9.0, 30.0][i % 4]);
+                Tensor::from_vec(v.collect::<Vec<f32>>(), (tokens, topk, n), &dev)
+            };
+            let (g, u) = (spread(7)?, spread(8)?);
+            let ids: Vec<u32> = (0..rows).map(|r| ((r * 7 + r / topk) % experts) as u32).collect();
+            // A wave's row: the even experts resolve, to an address no kernel here follows.
+            let row = Tensor::from_vec((0..experts).map(|e| (e % 2 == 0) as i64).collect(), experts, &dev)?;
+            let ids_t = Tensor::from_vec(ids.clone(), (tokens, topk), &dev)?;
+            let (held, chain) = (host(&g)?, apply_expert_activation(&g, &u, act)?);
+            let got = moe_activate(&g, &u, ExpertRow { row: &row, segments: &[] }, &ids_t, act)?;
+            let in_place = got.dtype() == DType::F32;
+            let (want, got) =
+                (host(&chain.to_dtype(got.dtype())?.to_dtype(DType::F32)?)?, host(&got.to_dtype(DType::F32)?)?);
+            let bad = (0..rows * n).filter(|&i| match ids[i / n] % 2 == 0 {
+                true => got[i].to_bits() != want[i].to_bits(),
+                false => in_place && got[i].to_bits() != held[i].to_bits(),
+            });
+            assert_eq!(bad.count(), 0, "{act:?} at {tokens} tokens (in place: {in_place})");
         }
         Ok(())
     }

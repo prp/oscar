@@ -100,6 +100,7 @@ mod tests {
             (ModelPreset::Qwen3CoderNext, "Qwen3-Coder-Next-Q4im"),
             (ModelPreset::Glm53Flash, "GLM-5.3-Flash-Q3im"),
             (ModelPreset::Qwen38FlashNext, "Qwen3.8-Flash-Next-Q3im"),
+            (ModelPreset::Qwen4A3B, "Qwen4-35B-A3B-Q4im"),
         ];
         assert_eq!(want.len(), ModelPreset::value_variants().len());
         for (preset, name) in want {

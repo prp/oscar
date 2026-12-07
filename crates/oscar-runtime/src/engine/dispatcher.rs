@@ -6,10 +6,9 @@ use std::sync::{Arc, OnceLock};
 
 use candle_core::{DType, Result, Tensor};
 use oscar_kernels::{
-    fused_down_alignment, fused_gateup_alignment, moe_down, moe_gateup, moe_gemm, moe_matvec, moe_topk_weighted_sum,
-    Metal,
+    fused_down_alignment, fused_gateup_alignment, moe_activate, moe_down, moe_gateup, moe_gemm, moe_matvec,
+    moe_topk_weighted_sum, Metal,
 };
-use oscar_models::ffn::apply_expert_activation;
 use oscar_models::moe::{MoeKernelDispatcher, MoeLookahead, RoutedLayer, RunnerUps};
 
 use crate::engine::eval::PrefillEvent;
@@ -81,7 +80,6 @@ pub struct OffloadDispatcher {
     draft_window: OnceLock<Arc<draft::DraftedWindow>>,
     /// From 1, so the load's dummy decode opens nothing; a prefill zeroes it.
     decode_tokens: AtomicU64,
-    logged_run_ahead: AtomicBool,
 }
 
 thread_local! {
@@ -156,7 +154,6 @@ impl OffloadDispatcher {
             router_tables: Arc::new(OnceLock::new()),
             draft_window: OnceLock::new(),
             decode_tokens: AtomicU64::new(1),
-            logged_run_ahead: AtomicBool::new(false),
         };
         pd.note_pool_regime();
         Ok(pd)
@@ -311,76 +308,47 @@ impl OffloadDispatcher {
     }
 }
 
-/// Each projection's kernel per call, GEMM or matvec, keyed on the whole call's token count, never a slice's: the
-/// two differ in FP. Gate and up cross over at 256 tokens on Q4_K; down at every multi-token call, as per-slot outputs
-/// let a carrier sum its waves once, in a sealed layer's order.
-#[derive(Clone, Copy)]
-struct MoeFormulation {
-    mm_gate_up: bool,
-    mm_down: bool,
-}
-
-/// F32 `(tokens, down's n)`, no shared expert; `experts` are what the rows resolve, the GEMM's columns (`None`: all).
+/// F32 `(tokens, down's n)` from the experts' input `xs`; `experts` are the GEMM's columns (`None`: all).
 /// `down_into` keeps down's per-slot outputs unsummed, in one tensor the first call makes and later calls fill.
 #[allow(clippy::too_many_arguments)]
 fn route_rows(
     layer: &RoutedLayer, xs: &Tensor, pools: &BankPools, rows: [&Tensor; 3], experts: Option<&Tensor>,
-    topk_ids: &Tensor, topk_weights: &Tensor, miss_count: &Tensor, call_tokens: usize,
-    down_into: Option<&mut Option<Tensor>>,
+    topk_ids: &Tensor, topk_weights: &Tensor, miss_count: &Tensor, down_into: Option<&mut Option<Tensor>>,
 ) -> Result<Tensor> {
     let (gate, up, down) = layer.expert_tensors();
     let experts = experts.unwrap_or(&gate.all_experts);
-    let xs_for_moe = &layer.expert_input(xs)?;
-    if gate.n != up.n || gate.k != up.k {
-        candle_core::bail!(
-            "gate/up shape mismatch: gate=({gn},{gk}) up=({un},{uk})",
-            gn = gate.n,
-            gk = gate.k,
-            un = up.n,
-            uk = up.k,
-        );
-    }
-    if down.k != gate.n {
-        candle_core::bail!("down K ({}) != gate N ({}) - MoE shape mismatch", down.k, gate.n);
+    if (gate.n, gate.k) != (up.n, up.k) || down.k != gate.n {
+        let shapes = [(gate.n, gate.k), (up.n, up.k), (down.n, down.k)];
+        candle_core::bail!("MoE shape mismatch: gate, up and down are (n, k) = {shapes:?}");
     }
     let num_experts = gate.num_experts;
     let [gate_row, up_row, down_row] = pools.rows(rows);
-    let (activation, f) =
-        (layer.activation, MoeFormulation { mm_gate_up: call_tokens >= 256, mm_down: call_tokens >= 2 });
+    // GEMM or matvec, which differ in FP: gate and up cross over at 256 tokens on Q4_K, down at every multi-token
+    // call, as per-slot outputs let a carrier sum its waves once, in a sealed layer's order.
+    let tokens = topk_ids.dim(0)?;
+    let (activation, mm_gate_up, mm_down) = (layer.activation, tokens >= 256, tokens >= 2);
 
     // The fused gate+up takes one format for both stacks.
     let fused_gateup = gate.dtype == up.dtype
         && fused_gateup_alignment(gate.dtype, activation).is_some_and(|a| gate.n.is_multiple_of(a));
-    let activated = if f.mm_gate_up {
-        let g = moe_gemm(gate_row, gate.dtype, experts, num_experts, gate.n, gate.k, xs_for_moe, topk_ids, None)?;
-        let u = moe_gemm(up_row, up.dtype, experts, num_experts, up.n, up.k, xs_for_moe, topk_ids, None)?;
-        apply_expert_activation(&g, &u, activation)?
-    } else if fused_gateup {
-        moe_gateup(
-            gate_row,
-            up_row,
-            gate.dtype,
-            activation,
-            num_experts,
-            gate.n,
-            gate.k,
-            topk_ids,
-            xs_for_moe,
-            miss_count,
-        )?
+    let activated = if !mm_gate_up && fused_gateup {
+        moe_gateup(gate_row, up_row, gate.dtype, activation, num_experts, gate.n, gate.k, topk_ids, xs, miss_count)?
     } else {
-        let g = moe_matvec(gate_row, gate.dtype, num_experts, gate.n, gate.k, xs_for_moe, topk_ids, None)?;
-        let u = moe_matvec(up_row, up.dtype, num_experts, up.n, up.k, xs_for_moe, topk_ids, None)?;
-        apply_expert_activation(&g, &u, activation)?
+        let project = |row, w: &oscar_models::ffn::RoutedExperts| match mm_gate_up {
+            true => moe_gemm(row, w.dtype, experts, num_experts, w.n, w.k, xs, topk_ids, None),
+            false => moe_matvec(row, w.dtype, num_experts, w.n, w.k, xs, topk_ids, None),
+        };
+        // Over the rows these experts own alone: a wave leaves the call's other rows to their own waves.
+        moe_activate(&project(gate_row, gate)?, &project(up_row, up)?, gate_row, topk_ids, activation)?
     };
 
     let topk_w = topk_weights.to_dtype(DType::F32)?;
     let fused_down = fused_down_alignment(down.dtype).is_some_and(|a| down.n.is_multiple_of(a));
-    if !f.mm_down && fused_down && down_into.is_none() {
+    if !mm_down && fused_down && down_into.is_none() {
         return moe_down(down_row, down.dtype, num_experts, down.n, down.k, topk_ids, &topk_w, &activated);
     }
     let into = down_into.as_ref().and_then(|slot| slot.as_ref());
-    let down_out = if f.mm_down {
+    let down_out = if mm_down {
         moe_gemm(down_row, down.dtype, experts, num_experts, down.n, down.k, &activated, topk_ids, into)?
     } else {
         moe_matvec(down_row, down.dtype, num_experts, down.n, down.k, &activated, topk_ids, into)?
@@ -408,7 +376,7 @@ impl OffloadDispatcher {
         }
         let result = self.forward_routed(self.begin_call(&self.pool, layer, xs, stream)?);
         if is_multi_token_forward(tokens) {
-            self.eval.prefill(PrefillEvent::Dispatch { t0: t_dispatch });
+            self.eval.prefill(PrefillEvent::Dispatch { t0: t_dispatch, tokens: tokens as u64 });
             // The bar's prompt count moves by the layer.
             mistralrs_core::live::prompt_layer(tokens as u64);
         }
@@ -466,7 +434,9 @@ impl OffloadDispatcher {
         debug_assert_eq!(ids.dims()[0], call.tokens, "the routing is [tokens, k]");
         let miss = self.miss_slot(&call)?;
         let rows = [&rows[0], &rows[1], &rows[2]];
-        let routed = route_rows(call.layer, &call.xs, pools, rows, None, ids, weights, &miss, call.tokens, None)?;
+        let input = call.layer.expert_input(&call.xs)?;
+        let routed = route_rows(call.layer, &input, pools, rows, None, ids, weights, &miss, None)?;
+        drop(input);
         if commit {
             call.device.flush_commands()?;
         }

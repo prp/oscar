@@ -14,8 +14,8 @@ pub(crate) const PAGE: u64 = oscar_offload::segments::PAGE as u64;
 
 const MAGIC: &[u8; 4] = b"OSKR";
 const TRAILER: u64 = 16;
-/// Bumped with the payload layout; other versions are swept at startup.
-pub(crate) const FORMAT_VERSION: u32 = 4;
+/// Bumped with the payload layout or the rows a block may hold; other versions are swept at startup.
+pub(crate) const FORMAT_VERSION: u32 = 5;
 /// The store's key beside its records.
 pub(crate) const KEY_FILE: &str = "key.json";
 

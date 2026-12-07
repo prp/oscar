@@ -59,7 +59,8 @@ fn pool_of(halves: &[Option<(Vec<usize>, Vec<usize>)>], fill: impl Fn(usize, usi
     let (mut rows, mut off) = (Vec::new(), 0);
     for half in halves {
         rows.push(half.as_ref().map(|(k, v)| {
-            let row = LayerRows { k: k.clone(), v: v.clone(), k_offset: off, v_offset: off + count(k) * 4 };
+            let row =
+                LayerRows { k: k.clone(), v: v.clone(), k_offset: off, v_offset: off + count(k) * 4, side: vec![] };
             off += (count(k) + count(v)) * 4;
             row
         }));

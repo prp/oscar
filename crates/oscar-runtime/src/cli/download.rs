@@ -187,7 +187,9 @@ pub(crate) async fn prefetch_tokenizer(repo: &str) {
         // Without the client's own progress bars, which would draw over the console's lines.
         let api = hf_hub::api::sync::ApiBuilder::new().with_progress(false).build().ok()?;
         let model = api.model(repo);
-        for f in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"] {
+        // Whichever the repo holds: Qwen4 keeps its `tokenizer.json` in a folder.
+        let tokenizer = ["tokenizer.json", "tokenizer-compat/tokenizer.json"];
+        for f in tokenizer.into_iter().chain(["config.json", "tokenizer_config.json", "generation_config.json"]) {
             let _ = model.get(f);
         }
         Some(())

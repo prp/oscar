@@ -240,10 +240,10 @@ fn table_of(shards: &[(ShardId, &Content)], declaration: &ArchDeclaration) -> Re
                 continue; // shadowed by an earlier file
             }
             let elems = info.shape.dims().iter().product::<usize>() as u64;
-            t.total_params = t.total_params.saturating_add(elems);
-            // Never loaded: a trailing draft block, the sparse-attention indexer (the dense fallback), a routed stack.
-            if block.is_some_and(|b| b >= declaration.trunk_layers()) || name.contains(".indexer.") || routed.is_some()
-            {
+            t.total_params += elems * u64::from(name != "per_layer_token_embd.weight");
+            // Never loaded: a trailing draft block, an indexer the architecture runs dense, a routed stack.
+            let unread_index = name.contains(".indexer.") && declaration.attention.index.is_none();
+            if block.is_some_and(|b| b >= declaration.trunk_layers()) || unread_index || routed.is_some() {
                 continue;
             }
             let bytes = tensor_bytes(info);
@@ -542,7 +542,13 @@ mod tests {
                         role: if i < trunk { LayerRole::Trunk } else { LayerRole::Nextn },
                     })
                     .collect(),
-                attention: AttentionDecl { head_count: 64, key_len: key, value_len: value, kv_lora_rank: lora },
+                attention: AttentionDecl {
+                    head_count: 64,
+                    key_len: key,
+                    value_len: value,
+                    kv_lora_rank: lora,
+                    index: None,
+                },
                 ..ArchDeclaration::default()
             }
         };

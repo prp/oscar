@@ -395,8 +395,8 @@ pub fn moe_gemm(
     let columns = experts.elem_count();
     refuse_if!(columns == 0 || columns > 1024, "gemm: {columns} experts in the list; the routing table takes 1..=1024");
     let (input_topk_dim, x) = routed_input(x, num_tokens, topk, k)?;
-    refuse_if!(x.dtype() != DType::F32, "gemm requires F32 input, got {:?}", x.dtype());
     let geom = MmGeometry::new(Metal::of(&x, "input")?.dev, k, num_tokens);
+    refuse_if!(x.dtype() != DType::F32 && !(geom.nax && x.dtype() == DType::F16), "gemm: {:?} input", x.dtype());
     let x = geom.input(x)?;
     let ids = topk_ids.contiguous()?;
     let experts = experts.contiguous()?;
@@ -458,6 +458,45 @@ pub fn moe_gemm(
     // x token tiles (one past its expert's match count returns at once), y n / 64, z the listed experts.
     e.dispatch_thread_groups(size([num_tokens.div_ceil(geom.token_tile), n.div_ceil(64), columns]), size([128, 1, 1]));
     Ok(output)
+}
+
+/// `[t,s,:] = act(g[t,s,:], u[t,s,:])` over the rows whose expert `gate` resolves, a layer's or a wave's, in the host
+/// chain's bits: in place in `g`, or as halves where the down GEMM's tiles are halves, the other rows unwritten.
+pub fn moe_activate(
+    g: &Tensor, u: &Tensor, gate: ExpertRow<'_>, topk_ids: &Tensor, activation: ExpertActivation,
+) -> Result<Tensor> {
+    let (num_tokens, topk) = topk_shape(topk_ids, "activate")?;
+    let n = g.dim(candle_core::D::Minus1)?;
+    let fits = |t: &Tensor| t.dims() == [num_tokens, topk, n] && t.dtype() == DType::F32 && t.is_contiguous();
+    refuse_if!(
+        !fits(g) || !fits(u),
+        "activate: gate and up outputs must be contiguous F32 ({num_tokens}, {topk}, {n})"
+    );
+    check_row(gate, gate.row.elem_count(), "activate")?;
+    let ids = topk_ids.contiguous()?;
+    let (gm, um) = (Metal::of(g, "gate outputs")?, Metal::of(u, "up outputs")?);
+    let (row, idm) = (Metal::of(gate.row, "gate row")?, Metal::of(&ids, "topk_ids")?);
+    // SiTU's betas each beside the reciprocal candle's `x / β` multiplies by.
+    let (act, p) = match activation {
+        ExpertActivation::Silu => ("silu", [0.0f32; 4]),
+        ExpertActivation::SiluClamp { limit } => ("siluclamp", [limit, 0.0, 0.0, 0.0]),
+        ExpertActivation::SituGlu { beta_gate: b1, beta_up: b2 } => {
+            ("situ", [b1, (1.0 / b1 as f64) as f32, b2, (1.0 / b2 as f64) as f32])
+        }
+    };
+    let half = MmGeometry::new(gm.dev, n, num_tokens).nax;
+    let (y, o) = match half {
+        true => out(gm.dev, (num_tokens, topk, n), DType::F16, "moe-activations")?,
+        false => (g.clone(), Metal::of(g, "gate outputs")?),
+    };
+    let name = format!("oscar_moe_activate_{act}_{}", if half { "f16" } else { "f32" });
+    let pipe = pipeline(gm.dev, Family::Activate, &name)?;
+    launch(gm.dev, &pipe, "moe_activate", [num_tokens * topk, 1, 1], [64, 1, 1], |e| {
+        let (n, experts) = (n as i64, gate.row.elem_count() as i64);
+        set_params!(e, (&gm, &um, &o, &row, &idm, n, experts, &p[..]));
+        Ok(())
+    })?;
+    Ok(y)
 }
 
 /// The candle fork's kernel for formats with no fused entry: `[t,s,:] = w[e]·x[t(,s),:]`, unresolved slices unwritten.

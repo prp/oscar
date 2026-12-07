@@ -361,7 +361,8 @@ fn assemble_view(
     Ok(oscar_models::draft::DraftPagedView { pools: kv.pools.clone(), table, block_size: bs })
 }
 
-/// Engine block `src`'s first `part` rows over drafter block `dst`'s, every layer's K and V, on the drafter's queue.
+/// Engine block `src`'s first `part` rows over drafter block `dst`'s, every layer's K, V and finished index keys (an
+/// open key starts from zero: the engine may be adding to its own), on the drafter's queue.
 fn rebase_partial_block(
     memory: &dyn mistralrs_core::paged_attention::KvBlockMemory, src: usize, dst: usize, part: usize,
 ) -> Result<()> {
@@ -369,15 +370,23 @@ fn rebase_partial_block(
     let es = layout.dtype.size_in_bytes();
     let (src_block, dst_block) = (memory.block(src)?, memory.block(dst)?);
     for (_, rows) in layout.kv_layers() {
-        for (dims, offset) in [(&rows.k, rows.k_offset), (&rows.v, rows.v_offset)] {
+        let side_offset = rows.v_offset + rows.v.iter().product::<usize>() * es;
+        for (dims, offset) in [(&rows.k, rows.k_offset), (&rows.v, rows.v_offset), (&rows.side, side_offset)] {
             let elems: usize = dims.iter().product();
-            if elems == 0 {
+            if dims.is_empty() || elems == 0 {
                 continue;
             }
             let token_dim = if dims.len() == 2 { 0 } else { 2 };
             let row = |block: &Tensor| block.narrow(0, offset / es, elems)?.reshape(dims.as_slice());
-            let head = row(&src_block)?.narrow(token_dim, 0, part)?.contiguous()?;
-            row(&dst_block)?.slice_set(&head, token_dim, 0)?;
+            let whole = part * dims[token_dim] / layout.block_size;
+            if whole > 0 {
+                let head = row(&src_block)?.narrow(token_dim, 0, whole)?.contiguous()?;
+                row(&dst_block)?.slice_set(&head, token_dim, 0)?;
+            }
+            if part * dims[token_dim] % layout.block_size != 0 {
+                let open = row(&dst_block)?.narrow(token_dim, whole, 1)?;
+                open.slice_set(&open.zeros_like()?, token_dim, 0)?;
+            }
         }
     }
     Ok(())
@@ -526,7 +535,10 @@ mod tests {
         let layout = KvBlockLayout {
             block_size: 4,
             dtype: DType::F32,
-            rows: vec![Some(LayerRows { k: vec![1, 2, 4, 2], v: vec![1, 4, 4], k_offset: 0, v_offset: 64 }), None],
+            rows: vec![
+                Some(LayerRows { k: vec![1, 2, 4, 2], v: vec![1, 4, 4], k_offset: 0, v_offset: 64, side: vec![] }),
+                None,
+            ],
         };
         mistralrs_core::paged_attention::set_kv_layout(layout.clone());
         let dev = Device::Cpu;

@@ -1,6 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-//! `qwen4exp` (Qwen3.8-Flash-Next): a GDN/attention hybrid under hyper-connected residual streams, with a PLE layer.
+//! `qwen4exp` (Qwen3.8-Flash-Next, Qwen4-35B-A3B): a GDN/attention hybrid under hyper-connected residual streams, with a PLE layer.
 //! The QSA indexer is never loaded: the dense paged path is the reference's answer without one.
 
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use mistralrs_quant::{MatMul, QuantMethod};
 
 use crate::draft::Source;
 use crate::embedding::QuantizedEmbedding;
-use crate::hc::{stream_scatter, LowRankHyperConnection};
+use crate::hc::{grouped_norm, stream_scatter, LowRankHyperConnection};
 use crate::moe::{load_moe_with_shared, RoutedLayer};
 use crate::ple::PleParams;
 use crate::qwen_hybrid::{mrope_cos_sin, GdnProps, Mixer};
@@ -169,7 +169,6 @@ pub struct ModelWeights {
     hidden: usize,
     hc_mult: usize,
     rms_norm_eps: f64,
-    unit_gain: Tensor,
 }
 
 fn load_ple_block<R: std::io::Seek + std::io::Read>(
@@ -220,7 +219,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             norm_w: crate::load::f32_dequant(&mut ct, "output_hc_norm.weight", device)?,
             down: crate::load::quant(ct.tensor("output_hc_down.weight", device)?)?,
             up: crate::load::quant(ct.tensor("output_hc_up.weight", device)?)?,
-            inject: None,
+            inject: crate::hc::Inject::None,
         };
 
         let rope = props.mrope(device)?;
@@ -255,17 +254,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             hidden: props.embedding_length,
             hc_mult: props.hc_mult,
             rms_norm_eps: props.rms_norm_eps as f64,
-            unit_gain: Tensor::ones(props.embedding_length, DType::F32, &Device::Cpu)?.to_device_kept(device)?,
         })
     }
-}
-
-/// Per-stream RMS with the unit gain, then a `(h·d,)` gamma.
-fn grouped_norm(x: &Tensor, gamma: &Tensor, unit: &Tensor, h: usize, d: usize, eps: f64) -> Result<Tensor> {
-    let (b, s, hd) = x.dims3()?;
-    debug_assert_eq!(hd, h * d);
-    let normed = candle_nn::ops::rms_norm(&x.reshape((b, s, h, d))?.contiguous()?, unit, eps as f32)?;
-    normed.reshape((b, s, h * d))?.broadcast_mul(gamma)
 }
 
 /// The PLE layer's conv row: the engine's slot's, or the drafter's copy.
@@ -311,7 +301,7 @@ impl ModelWeights {
     }
 
     fn head(&self, streams: &Tensor, context_lens: Vec<(usize, usize)>) -> Result<Tensor> {
-        let (_, collapsed) = self.hc_head.forward(streams, &self.unit_gain, self.rms_norm_eps)?;
+        let (_, collapsed) = self.hc_head.forward(streams, self.rms_norm_eps)?;
         let xs = extract_logits(&collapsed, context_lens)?;
         MatMul.qmethod_matmul(&xs.contiguous()?, &*self.output)
     }
@@ -366,9 +356,8 @@ impl ModelWeights {
 
         let key = MatMul.qmethod_matmul(&emb, &*ple.key)?;
         let value = MatMul.qmethod_matmul(&emb, &*ple.value)?;
-        let key = grouped_norm(&key, &ple.norm_key, &self.unit_gain, h, d, self.rms_norm_eps)?;
-        let query =
-            grouped_norm(&streams.reshape((b, s, hc_dim))?, &ple.norm_query, &self.unit_gain, h, d, self.rms_norm_eps)?;
+        let key = grouped_norm(&key, &ple.norm_key, h, self.rms_norm_eps)?;
+        let query = grouped_norm(&streams.reshape((b, s, hc_dim))?, &ple.norm_query, h, self.rms_norm_eps)?;
 
         let sg = key.reshape((b, s, h, d))?.broadcast_mul(&query.reshape((b, s, h, d))?)?.sum(D::Minus1)?;
         let sg = (sg / (self.hidden as f64).sqrt())?;
@@ -378,23 +367,16 @@ impl ModelWeights {
 
         let gated = value.reshape((b, s, 1, d))?.broadcast_mul(&gate.unsqueeze(D::Minus1)?)?.reshape((b, s, hc_dim))?;
 
-        let normalized = grouped_norm(&gated, &ple.norm_conv, &self.unit_gain, h, d, self.rms_norm_eps)?;
+        let normalized = grouped_norm(&gated, &ple.norm_conv, h, self.rms_norm_eps)?;
 
         // Dilated depthwise causal conv over [history | chunk]: tap k reads (kernel-1-k)·dilation back.
         let hist_w = ple.hist_width;
         let padded = Tensor::cat(&[hist.transpose(1, 2)?.contiguous()?, normalized.clone()], 1)?;
-        let mut conv_out: Option<Tensor> = None;
-        for k in 0..ple.conv_kernel {
+        let tap = |k: usize| -> Result<Tensor> {
             let start = hist_w - (ple.conv_kernel - 1 - k) * ple.dilation;
-            let shifted = padded.narrow(1, start, s)?;
-            let wk = ple.conv_w.narrow(1, k, 1)?.contiguous()?.reshape(hc_dim)?;
-            let term = shifted.broadcast_mul(&wk)?;
-            conv_out = Some(match conv_out {
-                Some(acc) => (acc + term)?,
-                None => term,
-            });
-        }
-        let conv_out = candle_nn::ops::silu(&conv_out.expect("kernel > 0"))?;
+            padded.narrow(1, start, s)?.broadcast_mul(&ple.conv_w.narrow(1, k, 1)?.contiguous()?.reshape(hc_dim)?)
+        };
+        let conv_out = candle_nn::ops::silu(&(1..ple.conv_kernel).try_fold(tap(0)?, |acc, k| acc + tap(k)?)?)?;
 
         let add = (gated + conv_out)?.reshape((b, s, h, d))?;
         let new_streams = (streams + add)?;
@@ -450,9 +432,7 @@ impl ModelWeights {
                     let _ = md.wait_until_completed();
                 }
             }
-            let residual = streams;
-            let (inject, collapsed) = layer.hc_attn.forward(&residual, &self.unit_gain, self.rms_norm_eps)?;
-            let inject = inject.expect("layer mixers carry the inject head");
+            let (inject, collapsed) = layer.hc_attn.forward(&streams, self.rms_norm_eps)?;
             let attn_out = match &layer.attn {
                 Mixer::Full(attn) => {
                     let meta = source.attention(i)?;
@@ -467,13 +447,11 @@ impl ModelWeights {
                     out.to_dtype(DType::F32)?
                 }
             };
-            streams = stream_scatter(&residual, &inject, &attn_out)?;
+            streams = stream_scatter(&streams, &inject.expect("layer mixers carry the inject head"), &attn_out)?;
 
-            let residual = streams;
-            let (inject, collapsed) = layer.hc_ffn.forward(&residual, &self.unit_gain, self.rms_norm_eps)?;
-            let inject = inject.expect("layer mixers carry the inject head");
+            let (inject, collapsed) = layer.hc_ffn.forward(&streams, self.rms_norm_eps)?;
             let moe_out = layer.moe.forward(&collapsed, None)?.stream.to_dtype(DType::F32)?;
-            streams = stream_scatter(&residual, &inject, &moe_out)?;
+            streams = stream_scatter(&streams, &inject.expect("layer mixers carry the inject head"), &moe_out)?;
         }
         Ok(streams)
     }

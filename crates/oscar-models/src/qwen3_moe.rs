@@ -90,7 +90,7 @@ impl PlainAttention for Qwen3Attention {
             Pools::Draft(view) => view.layer_pools(i)?,
         };
         let pools = (&key_cache, &value_cache);
-        let y = crate::attention::paged_attention(&q, &k, &v, pools, input_metadata, &d.sdpa_params)?;
+        let y = crate::attention::paged_attention(&q, &k, &v, pools, input_metadata, &d.sdpa_params, None)?;
         let y = y.reshape((b_sz, seq_len, ()))?;
 
         let y = MatMul.qmethod_matmul(&y.to_dtype(x.dtype())?, &*self.attention_wo)?;

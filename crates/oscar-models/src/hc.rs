@@ -5,6 +5,7 @@ use std::sync::Arc;
 use candle_core::{DType, Device, Result, Tensor, D};
 use mistralrs_core::gguf::Content;
 use mistralrs_quant::{MatMul, QuantMethod};
+use oscar_kernels::metal_kernel::RowKernel;
 
 /// mHC (manifold-constrained hyper-connections) at one sub-layer site, as the vendor's `DeepseekV4HyperConnection`.
 pub struct HyperConnection {
@@ -82,8 +83,15 @@ pub struct LowRankHyperConnection {
     pub norm_w: Tensor,
     pub down: Arc<dyn QuantMethod>,
     pub up: Arc<dyn QuantMethod>,
-    /// `None` on the head mixer, which collapses without scattering back.
-    pub inject: Option<Arc<dyn QuantMethod>>,
+    pub inject: Inject,
+}
+
+/// A site's scatter weights: none on the head mixer, which collapses without scattering back; a tensor of their own;
+/// or `down`'s last `h` rows where the file merges the two (`hc_*_down_inject`), one product answering both.
+pub enum Inject {
+    None,
+    Own(Arc<dyn QuantMethod>),
+    Merged,
 }
 
 impl LowRankHyperConnection {
@@ -91,37 +99,68 @@ impl LowRankHyperConnection {
         ct: &mut Content<'_, R>, prefix: &str, site: &str, device: &Device, with_inject: bool,
     ) -> Result<Self> {
         let norm_w = crate::load::f32_dequant(ct, &format!("{prefix}.hc_{site}_norm.weight"), device)?;
+        let merged = ct.has_tensor(&format!("{prefix}.hc_{site}_down_inject.weight"));
         let mut qmm = |p: &str| crate::load::qmm(ct, prefix, &format!("hc_{site}_{p}.weight"), device);
-        Ok(Self { norm_w, down: qmm("down")?, up: qmm("up")?, inject: with_inject.then(|| qmm("inject")).transpose()? })
+        let (down, inject) = match (with_inject, merged) {
+            (true, true) => (qmm("down_inject")?, Inject::Merged),
+            (true, false) => (qmm("down")?, Inject::Own(qmm("inject")?)),
+            (false, _) => (qmm("down")?, Inject::None),
+        };
+        Ok(Self { norm_w, down, up: qmm("up")?, inject })
     }
 
-    /// `(inject_raw, collapsed)` from F32 streams `(b, s, h, d)`, `unit` the model's `(d,)` ones.
-    pub fn forward(&self, streams: &Tensor, unit: &Tensor, rms_eps: f64) -> Result<(Option<Tensor>, Tensor)> {
+    /// `(inject_raw, collapsed)` from F32 streams `(b, s, h, d)`.
+    pub fn forward(&self, streams: &Tensor, rms_eps: f64) -> Result<(Option<Tensor>, Tensor)> {
         let (b, s, h, d) = streams.dims4()?;
-        // Per-stream RMS, then the full gamma, where mHC's norm is flattened.
-        let normed = candle_nn::ops::rms_norm(&streams.contiguous()?, unit, rms_eps as f32)?;
-        let xn = normed.reshape((b, s, h * d))?.broadcast_mul(&self.norm_w)?;
-
+        let xn = grouped_norm(&streams.reshape((b, s, h * d))?, &self.norm_w, h, rms_eps)?;
         let lo = MatMul.qmethod_matmul(&xn, &*self.down)?;
-        let lo = candle_nn::ops::silu(&(lo / h as f64)?)?;
-        let gate = candle_nn::ops::sigmoid(&MatMul.qmethod_matmul(&lo, &*self.up)?)?;
-        let gated = xn.broadcast_mul(&gate)?.reshape((b, s, h, d))?;
-        let collapsed = (gated.sum(2)? / h as f64)?;
-
-        let inject_raw = match &self.inject {
-            Some(w) => Some(MatMul.qmethod_matmul(&xn, &**w)?),
-            None => None,
+        let (lo, inject_raw) = match &self.inject {
+            Inject::None => (lo, None),
+            Inject::Own(w) => (lo, Some(MatMul.qmethod_matmul(&xn, &**w)?)),
+            Inject::Merged => {
+                let n = lo.dim(D::Minus1)? - h;
+                (lo.narrow(D::Minus1, 0, n)?.contiguous()?, Some(lo.narrow(D::Minus1, n, h)?.contiguous()?))
+            }
         };
-        Ok((inject_raw, collapsed))
+        let up = MatMul.qmethod_matmul(&candle_nn::ops::silu(&(lo / h as f64)?)?, &*self.up)?;
+        // The mean over streams of `xn · sigmoid(up)`, the streams paired as candle's strided sum pairs them.
+        let body = format!(
+            "  for (int i = tid; i < D; i += block_dim) {{\n    float acc[2] = {{0.0f, 0.0f}};\n    \
+             for (int k = 0; k < {h}; k++)\n      \
+             acc[k & 1] = acc[k & 1] + xn[k * D + i] * (1.0f / (1.0f + exp(-up[k * D + i])));\n    \
+             out[i] = (acc[0] + acc[1]) * {:e}f;\n  }}\n",
+            (1.0 / h as f64) as f32
+        );
+        let kernel = RowKernel { name: "hc_collapse", inputs: &["xn", "up"], outputs: &["out"], body: &body };
+        Ok((inject_raw, kernel.run(&[&xn, &up], b * s, d)?.remove(0).reshape((b, s, d))?))
     }
 }
 
-/// The identity-comb scatter `streams' = streams + out ⊗ 2·sigmoid(inject_raw / h)`.
+/// Per-stream RMS, then the `(h·d,)` gamma, over `(b, s, h·d)`: candle's rmsnorm order and its fast-math `rsqrt`.
+pub fn grouped_norm(x: &Tensor, gamma: &Tensor, h: usize, eps: f64) -> Result<Tensor> {
+    let (b, s, hd) = x.dims3()?;
+    let body = format!(
+        "  const int d = D / {h};\n  for (int k = 0; k < D; k += d) {{\n    float ss = 0.0f;\n    \
+         for (int i = k + tid; i < k + d; i += block_dim) {{ const float v = x[i]; ss = fma(v, v, ss); }}\n    \
+         const float sum = row_sum_tree(ss, shm, tid, block_dim);\n    float inv;\n    {{\n\
+         #pragma clang fp reassociate(on)\n#pragma clang fp contract(fast)\n      \
+         inv = rsqrt(sum / float(d) + {eps:e}f);\n    }}\n    \
+         for (int i = k + tid; i < k + d; i += block_dim) xn[i] = x[i] * inv * g[i];\n  }}\n"
+    );
+    let kernel = RowKernel { name: "hc_grouped_norm", inputs: &["x", "g"], outputs: &["xn"], body: &body };
+    kernel.run(&[x, gamma], b * s, hd)?.remove(0).reshape((b, s, hd))
+}
+
+/// The identity-comb scatter `streams' = streams + out ⊗ 2·sigmoid(inject_raw / h)`, as candle's ops give it.
 pub fn stream_scatter(streams: &Tensor, inject_raw: &Tensor, out: &Tensor) -> Result<Tensor> {
-    let (_b, _s, h, _d) = streams.dims4()?;
-    let w = (candle_nn::ops::sigmoid(&(inject_raw / h as f64)?)? * 2.0)?;
-    let scaled = w.unsqueeze(D::Minus1)?.broadcast_mul(&out.unsqueeze(2)?)?;
-    streams + scaled
+    let (b, s, h, d) = streams.dims4()?;
+    let body = format!(
+        "  for (int j = tid; j < D; j += block_dim)\n    \
+         res[j] = st[j] + 2.0f * (1.0f / (1.0f + exp(-(inj[j / {d}] * {:e}f)))) * o[j % {d}];\n",
+        (1.0 / h as f64) as f32
+    );
+    let kernel = RowKernel { name: "hc_scatter", inputs: &["st", "inj", "o"], outputs: &["res"], body: &body };
+    kernel.run(&[&streams.reshape((b * s, h * d))?, inject_raw, out], b * s, h * d)?.remove(0).reshape((b, s, h, d))
 }
 
 #[cfg(test)]
@@ -189,7 +228,7 @@ mod tests {
     #[test]
     #[rustfmt::skip] // the reference values, an array a line
     fn low_rank_hyper_connection_matches_reference() -> Result<()> {
-        let dev = Device::Cpu;
+        let dev = oscar_offload::pools::test_device()?;
         let streams_v: &[f32] = &[-0.25091975927352905f32, 0.9014286398887634f32, 0.46398788690567017f32, 0.197316974401474f32, -0.6879627108573914f32, -0.6880109310150146f32, -0.8838327527046204f32, 0.7323523163795471f32, 0.20223002135753632f32, 0.4161451458930969f32, -0.9588310122489929f32, 0.9398196935653687f32, 0.6648852825164795f32, -0.5753217935562134f32, -0.6363500952720642f32, -0.6331909894943237f32, -0.3915155231952667f32, 0.04951286315917969f32, -0.13610996305942535f32, -0.4175417125225067f32, 0.22370578348636627f32, -0.72101229429245f32, -0.4157107174396515f32, -0.2672763168811798f32, -0.08786003291606903f32, 0.5703518986701965f32, -0.6006524562835693f32, 0.02846887707710266f32, 0.18482913076877594f32, -0.907099187374115f32, 0.21508970856666565f32, -0.6589517593383789f32];
         let w_norm_v: &[f32] = &[0.5650516152381897f32, 1.4488855600357056f32, 1.4656320810317993f32, 1.3083972930908203f32, 0.8046137690544128f32, 0.5976721048355103f32, 1.1842330694198608f32, 0.9401524662971497f32, 0.6220382452011108f32, 0.9951769113540649f32, 0.534388542175293f32, 1.40932035446167f32, 0.7587800025939941f32, 1.162522315979004f32, 0.8117110729217529f32, 1.0200680494308472f32, 1.0467102527618408f32, 0.6848544478416443f32, 1.469584584236145f32, 1.2751327753067017f32, 1.4394989013671875f32, 1.3948273658752441f32, 1.0979000329971313f32, 1.4218742847442627f32, 0.5884925127029419f32, 0.6959828734397888f32, 0.5452272891998291f32, 0.8253303170204163f32, 0.8886772990226746f32, 0.7713490128517151f32, 1.328737497329712f32, 0.8567533493041992f32];
         let w_down_v: &[f32] = &[-0.08762619644403458f32, 0.01707843318581581f32, -0.14363031089305878f32, 0.12087879329919815f32, -0.17017973959445953f32, 0.19475477933883667f32, 0.10889790952205658f32, -0.12051372975111008f32, -0.19779115915298462f32, 0.12618456780910492f32, 0.08274293690919876f32, 0.0916028693318367f32, 0.1085081398487091f32, -0.17038214206695557f32, -0.05661370977759361f32, -0.1536523699760437f32, 0.1452413648366928f32, 0.049319252371788025f32, -0.06764078885316849f32, -0.17457665503025055f32, -0.075607068836689f32, -0.0699266716837883f32, 0.09184247255325317f32, 0.055022988468408585f32, 0.15488509833812714f32, -0.0111140301451087f32, -0.15216229856014252f32, 0.08529791235923767f32, 0.10431402176618576f32, 0.024510879069566727f32, 0.10838687419891357f32, -0.0024817613884806633f32, 0.009093131870031357f32, -0.028983592987060547f32, -0.18983234465122223f32, -0.1568434238433838f32, -0.1874283254146576f32, 0.05456416308879852f32, -0.07425760477781296f32, 0.0034282763954252005f32, 0.1630265861749649f32, -0.10028310865163803f32, -0.035846829414367676f32, 0.10222045332193375f32, -0.10848073661327362f32, -0.16920803487300873f32, -0.0840994194149971f32, -0.13551148772239685f32, 0.17187906801700592f32, 0.1232481524348259f32, 0.053361501544713974f32, 0.14858423173427582f32, 0.12146882712841034f32, -0.12537197768688202f32, 0.1570235937833786f32, 0.0157368965446949f32, 0.12297606468200684f32, 0.15843652188777924f32, -0.07279860973358154f32, -0.1559792309999466f32, -0.1088259369134903f32, -0.02915688417851925f32, 0.12720590829849243f32, 0.14429223537445068f32, -0.1972191482782364f32, 0.004298921208828688f32, -0.03303559869527817f32, -0.1111568734049797f32, -0.1520538479089737f32, -0.06495393067598343f32, 0.17716388404369354f32, -0.07071882486343384f32, 0.007516248617321253f32, 0.08120758086442947f32, -0.05454815924167633f32, 0.18871283531188965f32, 0.1849789172410965f32, -0.09928708523511887f32, -0.001100597670301795f32, -0.07964867353439331f32, -0.08606380224227905f32, -0.18524521589279175f32, 0.04382573440670967f32, 0.0010716093238443136f32, -0.1794085055589676f32, -0.0885414108633995f32, 0.1633063554763794f32, -0.10417524725198746f32, -0.14204205572605133f32, -0.004218895919620991f32, 0.19426017999649048f32, -0.10317789018154144f32, 0.06885422021150589f32, 0.10464784502983093f32, -0.10494498163461685f32, 0.0912865400314331f32];
@@ -201,21 +240,20 @@ mod tests {
         let want_streams2: &[f32] = &[-0.01922972872853279f32, 1.2005445957183838f32, 0.24915744364261627f32, -0.12060412764549255f32, -0.4409525394439697f32, -0.3855893909931183f32, -0.40038251876831055f32, 0.6462267637252808f32, 0.45254233479499817f32, 0.7393028140068054f32, -1.19092857837677f32, 0.5963454842567444f32, 0.9317491054534912f32, -0.24859285354614258f32, -0.11404213309288025f32, -0.7262389063835144f32, -0.11678135395050049f32, 0.40419960021972656f32, -0.39085230231285095f32, -0.7945272326469421f32, 0.516606330871582f32, -0.3624058663845062f32, 0.15755648910999298f32, -0.3694024980068207f32, 0.09448622167110443f32, 0.8057641983032227f32, -0.769729733467102f32, -0.22174352407455444f32, 0.3792327642440796f32, -0.6690853238105774f32, 0.5955779552459717f32, -0.7267348170280457f32];
 
         let (h, d, lr) = (4usize, 8usize, 3usize);
-        let hc = LowRankHyperConnection {
-            norm_w: t(w_norm_v, &[h * d], &dev),
-            down: weight(w_down_v, lr, h * d, &dev)?,
-            up: weight(w_up_v, h * d, lr, &dev)?,
-            inject: Some(weight(w_inject_v, h, h * d, &dev)?),
-        };
-        let streams = t(streams_v, &[1, 1, h, d], &dev);
-        let (inject_raw, collapsed) = hc.forward(&streams, &Tensor::ones(d, DType::F32, &dev)?, 1e-06)?;
-        let inject_raw = inject_raw.expect("inject head present");
-        assert_close(&collapsed, want_collapsed, "collapsed");
-        assert_close(&inject_raw, want_inject, "inject");
-
-        let out = t(out_v, &[1, 1, d], &dev);
-        let s2 = stream_scatter(&streams, &inject_raw, &out)?;
-        assert_close(&s2, want_streams2, "streams2");
+        let (streams, out) = (t(streams_v, &[1, 1, h, d], &dev), t(out_v, &[1, 1, d], &dev));
+        // The scatter weights apart, then merged under `down` by rows: the same answers.
+        for (down, inject) in [
+            (weight(w_down_v, lr, h * d, &dev)?, Inject::Own(weight(w_inject_v, h, h * d, &dev)?)),
+            (weight(&[w_down_v, w_inject_v].concat(), lr + h, h * d, &dev)?, Inject::Merged),
+        ] {
+            let up = weight(w_up_v, h * d, lr, &dev)?;
+            let hc = LowRankHyperConnection { norm_w: t(w_norm_v, &[h * d], &dev), down, up, inject };
+            let (inject_raw, collapsed) = hc.forward(&streams, 1e-06)?;
+            let inject_raw = inject_raw.expect("inject head present");
+            assert_close(&collapsed, want_collapsed, "collapsed");
+            assert_close(&inject_raw, want_inject, "inject");
+            assert_close(&stream_scatter(&streams, &inject_raw, &out)?, want_streams2, "streams2");
+        }
         Ok(())
     }
 }

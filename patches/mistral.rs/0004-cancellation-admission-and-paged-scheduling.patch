@@ -75,10 +75,10 @@ index fc8eefe3..07c06314 100644
          None
      }
 diff --git c/mistralrs-core/src/paged_attention/config.rs w/mistralrs-core/src/paged_attention/config.rs
-index beb54666..157d8a4e 100644
+index beb54666..bb01a279 100644
 --- c/mistralrs-core/src/paged_attention/config.rs
 +++ w/mistralrs-core/src/paged_attention/config.rs
-@@ -24,14 +24,30 @@ pub trait ModelConfigLike {
+@@ -24,14 +24,35 @@ pub trait ModelConfigLike {
      fn v_head_dim_for_layer(&self, _layer_idx: usize) -> usize {
          self.v_head_dim()
      }
@@ -97,11 +97,16 @@ index beb54666..157d8a4e 100644
      fn kv_cache_layout(&self) -> KvCacheLayout {
          KvCacheLayout::Standard
      }
++    /// A sparse-attention model's index beside each KV layer's rows: (key length, tokens a key).
++    fn kv_index(&self) -> Option<(usize, usize)> {
++        None
++    }
      fn kv_cache_elements_per_token(&self) -> usize {
 -        2 * self.num_kv_heads() * self.k_head_dim().max(self.v_head_dim())
 +        match self.kv_cache_layout() {
 +            KvCacheLayout::Standard => {
 +                2 * self.num_kv_heads() * self.k_head_dim().max(self.v_head_dim())
++                    + self.kv_index().map_or(0, |(len, ratio)| len / ratio)
 +            }
 +            KvCacheLayout::Mla {
 +                kv_lora_rank,
@@ -111,7 +116,7 @@ index beb54666..157d8a4e 100644
      }
  }
  
-@@ -73,13 +89,4 @@ impl ModelConfigLike for ModelConfigMetadata {
+@@ -73,13 +94,4 @@ impl ModelConfigLike for ModelConfigMetadata {
      fn kv_cache_layout(&self) -> KvCacheLayout {
          self.kv_cache_layout
      }
@@ -349,10 +354,10 @@ index 4b2ef979..da38ca41 100644
 +}
 diff --git c/mistralrs-core/src/paged_attention/kv_memory.rs w/mistralrs-core/src/paged_attention/kv_memory.rs
 new file mode 100644
-index 00000000..ca47857d
+index 00000000..a4964e6b
 --- /dev/null
 +++ w/mistralrs-core/src/paged_attention/kv_memory.rs
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,152 @@
 +//! The KV pool's memory, supplied from outside the engine: one object per block, block-major (every
 +//! layer's K row then V row), reached by the kernels through address tables indexed by block id.
 +
@@ -371,6 +376,15 @@ index 00000000..ca47857d
 +    pub v: Vec<usize>,
 +    pub k_offset: usize,
 +    pub v_offset: usize,
++    /// The row after V, a sparse-attention model's index: `[keys a block, key length]`, a key a run of tokens in
++    /// order; empty elsewhere.
++    pub side: Vec<usize>,
++}
++
++impl LayerRows {
++    pub fn side_elements(&self) -> usize {
++        if self.side.is_empty() { 0 } else { self.side.iter().product() }
++    }
 +}
 +
 +/// One block's bytes, row by row, in the cache dtype: what the memory allocates and a store writes.
@@ -414,20 +428,22 @@ index 00000000..ca47857d
 +                let k_offset = offset;
 +                offset += k.iter().product::<usize>() * es;
 +                let v_offset = offset;
-+                offset += v.iter().product::<usize>() * es;
-+                Some(LayerRows { k, v, k_offset, v_offset })
++                let side = model.kv_index().map_or(vec![], |(len, ratio)| vec![block_size / ratio, len]);
++                let rows = LayerRows { k, v, k_offset, v_offset, side };
++                offset += (rows.v.iter().product::<usize>() + rows.side_elements()) * es;
++                Some(rows)
 +            })
 +            .collect();
 +        Self { block_size, dtype, rows }
 +    }
 +
-+    /// A block's bytes: every layer's rows, K then V, in layer order.
++    /// A block's bytes: every layer's rows, K, V, then its side row, in layer order.
 +    pub fn block_bytes(&self) -> usize {
 +        let es = self.dtype.size_in_bytes();
 +        self.rows
 +            .iter()
 +            .flatten()
-+            .map(|r| (r.k.iter().product::<usize>() + r.v.iter().product::<usize>()) * es)
++            .map(|r| (r.k.iter().product::<usize>() + r.v.iter().product::<usize>() + r.side_elements()) * es)
 +            .sum()
 +    }
 +
@@ -995,7 +1011,7 @@ index 2339b681..b98b7676 100644
      pub fn caching_enabled(&self) -> bool {
          self.enable_caching
 diff --git c/mistralrs-core/src/paged_attention/scheduler.rs w/mistralrs-core/src/paged_attention/scheduler.rs
-index 8acb6229..1f032167 100644
+index 8acb6229..dd7ed2e6 100644
 --- c/mistralrs-core/src/paged_attention/scheduler.rs
 +++ w/mistralrs-core/src/paged_attention/scheduler.rs
 @@ -6,7 +6,7 @@ use std::{
@@ -1201,8 +1217,8 @@ index 8acb6229..1f032167 100644
 +        for seq in &ended {
 +            let mut guard = get_mut_arcmutex!(seq);
 +            self.let_go(&mut guard);
-+            let completed = matches!(guard.getstate(), SequenceState::Done(_));
-+            finished.push((*guard.id(), guard.get_toks().to_vec(), guard.mm_features().to_vec(), completed));
++            let (completed, toks) = (matches!(guard.getstate(), SequenceState::Done(_)), guard.get_toks());
++            finished.push((*guard.id(), toks[..toks.len().saturating_sub(1)].to_vec(), guard.mm_features().to_vec(), completed));
          }
  
 -        // Remove finished sequences from running
@@ -1210,8 +1226,8 @@ index 8acb6229..1f032167 100644
 -            .retain(|seq| !get_mut_arcmutex!(seq).is_finished_paged_attn());
 -
 -        // Cache and free blocks for finished sequences
-+        // Cache and free blocks for finished sequences. Only one that completed wrote its blocks: a failed
-+        // step may have written none, and caching those would hand their prefix to a later prompt.
++        // Cache and free blocks for finished sequences. Only one that completed wrote its blocks (a failed step may
++        // have written none), and never its last token's row: that token was sampled, not forwarded.
          if self.prefix_caching_enabled {
 -            for (id, tokens, mm_features) in &finished {
 +            for (id, tokens, mm_features, _) in finished.iter().filter(|f| f.3) {

@@ -16,12 +16,12 @@ pub struct RowKernel<'a> {
     pub body: &'a str,
 }
 
-/// How an input lies against the output's `(rows, D)`.
+/// How an input lies against the output's `(rows, D)`: a row of `D` each, one row for all, or a row of its own width.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Lay {
     Full,
     Row,
-    Col,
+    Wide(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,13 +43,10 @@ impl Input {
             Lay::Full
         } else if n == d && last == d {
             Lay::Row
-        } else if n == rows && last == 1 {
-            Lay::Col
+        } else if n == rows * last {
+            Lay::Wide(last)
         } else {
-            candle_core::bail!(
-                "row kernel: {name} has shape {:?}, expected ({rows}, {d}), ({d},) or ({rows}, 1)",
-                t.dims()
-            )
+            candle_core::bail!("row kernel: {name} has shape {:?}, expected {rows} rows or ({d},)", t.dims())
         };
         Ok(Self { lay, bf16 })
     }
@@ -60,11 +57,11 @@ impl Input {
             "float"
         }
     }
-    fn offset(self) -> &'static str {
+    fn offset(self) -> String {
         match self.lay {
-            Lay::Full => "(size_t)row * D",
-            Lay::Row => "0",
-            Lay::Col => "row",
+            Lay::Full => "(size_t)row * D".into(),
+            Lay::Row => "0".into(),
+            Lay::Wide(w) => format!("(size_t)row * {w}"),
         }
     }
 }
@@ -180,7 +177,8 @@ impl RowKernel<'_> {
         let pipeline = pipeline(dev, self, &ins)?;
         // candle's reduce block width, so `row_sum`'s tree is candle's: a power of two under any pipeline limit.
         let block_dim = 1usize << pipeline.max_total_threads_per_threadgroup().min((d / 2).next_power_of_two()).ilog2();
-        refuse_if!(block_dim < 64, "row kernel {}: D = {d} is below the 128 the row sum needs", self.name);
+        let short = block_dim < 64 && self.body.contains("row_sum(");
+        refuse_if!(short, "row kernel {}: D = {d} is below the 128 the row sum needs", self.name);
         let outputs =
             self.outputs.iter().map(|name| Ok(out(dev, (rows, d), DType::F32, name)?.0)).collect::<Result<Vec<_>>>()?;
         let bound = owned

@@ -26,6 +26,7 @@ pub(crate) enum Family {
     Mla,
     Sampler,
     Paged,
+    Activate,
 }
 
 fn error(what: impl std::fmt::Display) -> candle_core::Error {
@@ -100,7 +101,7 @@ pub(crate) fn pipeline(dev: &MetalDevice, family: Family, name: &str) -> Result<
 pub(crate) fn pipeline_with(
     dev: &MetalDevice, family: Family, name: &str, constants: &[(usize, bool)],
 ) -> Result<ComputePipeline> {
-    static FAMILIES: [OnceLock<Kernels>; 5] = [const { OnceLock::new() }; 5];
+    static FAMILIES: [OnceLock<Kernels>; 6] = [const { OnceLock::new() }; 6];
     let shader = match family {
         Family::Moe => Shader::Metallib(include_bytes!(concat!(env!("OUT_DIR"), "/oscar_kernels.metallib"))),
         // Source-only: precompiling would change the compile path its byte-exact gate assumes.
@@ -108,6 +109,7 @@ pub(crate) fn pipeline_with(
         // Compiled from source as `mistralrs-quant` compiled it, which its byte-exact results assume.
         Family::Mla => Shader::Source(include_str!("mla.metal")),
         Family::Sampler => Shader::Source(include_str!("sampler.metal")),
+        Family::Activate => Shader::Source(include_str!("activate.metal")),
         Family::Paged => Shader::Metallib(include_bytes!(concat!(env!("OUT_DIR"), "/oscar_paged.metallib"))),
     };
     let kernels = || Kernels { shader, library: OnceLock::new(), pipelines: RwLock::new(HashMap::new()) };

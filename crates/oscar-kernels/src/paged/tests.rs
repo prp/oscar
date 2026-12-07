@@ -4,7 +4,7 @@
 use candle_core::{DType, Device, Tensor};
 use oscar_offload::pools::test_device;
 
-use super::{paged_attention, reshape_and_cache};
+use super::{paged_attention, reshape_and_cache, Index};
 
 /// Each block's row address in one `[num_blocks, ...row]` buffer, as the block pool's tables give them.
 fn address_table(pool: &Tensor) -> Tensor {
@@ -50,6 +50,8 @@ struct Run {
     ctx: Vec<u32>,
     max_q_len: usize,
     out: Vec<f32>,
+    /// The caches, their address tables and the block tables.
+    pools: [Tensor; 5],
 }
 
 /// Every position cached through `reshape_and_cache`, as prompt chunks write before attending, then the kernel run.
@@ -95,10 +97,11 @@ fn run(s: &Scenario) -> Run {
     let tables = Tensor::from_vec(tables.concat(), (s.seqs.len(), blocks_per_seq), &dev).unwrap();
     let lens = Tensor::from_vec(ctx.clone(), (rows,), &dev).unwrap();
     let scale = 1.0 / (hd as f32).sqrt();
-    let out: Vec<f32> = paged_attention(&q, &k_addrs, &v_addrs, s.kv_heads, bs, &tables, &lens, max_ctx, scale, 1.0)
-        .and_then(|o| o.to_dtype(DType::F32)?.flatten_all()?.to_vec1())
-        .unwrap();
-    Run { q_rows, k, v, ctx, max_q_len, out }
+    let out: Vec<f32> =
+        paged_attention(&q, &k_addrs, &v_addrs, s.kv_heads, bs, &tables, &lens, max_ctx, scale, 1.0, None)
+            .and_then(|o| o.to_dtype(DType::F32)?.flatten_all()?.to_vec1())
+            .unwrap();
+    Run { q_rows, k, v, ctx, max_q_len, out, pools: [k_cache, v_cache, k_addrs, v_addrs, tables] }
 }
 
 /// Scalar f32 attention per row over the same rounded inputs; a padding row stays zero.
@@ -271,4 +274,121 @@ fn sdpa_matches_the_reference_as_serve_gathers_kv() {
     // The batch dim takes the head dim's stride; misread, the second kv head's query group reads the NaN pad rows.
     let g = Gather { padded: true, narrow_first: true, poison_pool: true, ..Gather::default() };
     assert_sdpa_close(&dev, &runt, &g, "narrow-then-unsqueeze K/V strides");
+}
+
+/// The index's slots after a prompt chunk and decode steps hold each finished block's key (its members' mean,
+/// normed, rotated to the first member) and the open block's sum; a query keeps the best blocks' cells in order and
+/// the open block's; a decode row over listed cells attends as the reference over them does.
+#[test]
+fn the_index_pools_keys_and_keeps_the_best_blocks_cells() {
+    let dev = test_device().expect("metal device");
+    let ix = Index { heads: 4, len: 128, ratio: 4, top: 16, rot: 64, side: 0, eps: 1e-6 };
+    let (n, bs, per_block) = (162usize, 32usize, 8usize);
+    let angle = |pos: usize, i: usize| pos as f32 * 1e4f32.powf(-(i as f32) / 32.0);
+    let cos_sin = |from: usize, rows: usize| {
+        let table = |f: fn(f32) -> f32| {
+            let host = (from..from + rows).flat_map(|p| (0..32).map(move |i| f(angle(p, i)))).collect::<Vec<f32>>();
+            Tensor::from_vec(host, (rows, 32), &dev).unwrap()
+        };
+        (table(f32::cos), table(f32::sin))
+    };
+    let synth_rows =
+        |base: usize, rows: usize, width: usize| -> Vec<f32> { (0..rows * width).map(|i| synth(base + i)).collect() };
+    let raw = synth_rows(17, n, 128);
+    let gamma: Vec<f32> = (0..128).map(|i| 1.0 + 0.5 * synth(900_001 + i)).collect();
+    let gamma_t = Tensor::from_vec(gamma.clone(), 128, &dev).unwrap();
+    let back = cos_sin(3, 1);
+    let back = Tensor::cat(&[&back.0, &back.1], 0).unwrap();
+    let blocks = n.div_ceil(bs);
+    // Block 0 stays unused; the sequence's blocks out of order.
+    let table: Vec<u32> = (0..blocks).map(|b| (blocks - b) as u32).collect();
+    let side = Tensor::zeros((blocks + 1, per_block, 128), DType::F16, &dev).unwrap();
+    let addrs = address_table(&side);
+    let pool = |from: usize, rows: usize| {
+        let rows_t = Tensor::from_vec(raw[from * 128..(from + rows) * 128].to_vec(), (rows, 128), &dev).unwrap();
+        let slots: Vec<i64> = (from..from + rows).map(|p| (table[p / bs] as usize * bs + p % bs) as i64).collect();
+        let lens: Vec<u32> = (from..from + rows).map(|p| p as u32 + 1).collect();
+        let (slots, lens) = (Tensor::from_vec(slots, rows, &dev).unwrap(), Tensor::from_vec(lens, rows, &dev).unwrap());
+        let (cos, sin) = cos_sin(from, rows);
+        ix.pool(&rows_t, &gamma_t, (&cos, &sin), &back, &addrs, bs, &slots, &lens, rows).unwrap();
+    };
+    // A chunk ending inside a block, one starting there, then decode steps.
+    pool(0, 70);
+    pool(70, 57);
+    (127..n).for_each(|p| pool(p, 1));
+    let got: Vec<Vec<Vec<f32>>> = to_f32(&side);
+    let slot = |j: usize| &got[table[j / per_block] as usize][j % per_block];
+    let rotate = |key: &mut [f32], pos: usize| {
+        for i in 0..32 {
+            let (c, s, x1, x2) = (angle(pos, i).cos(), angle(pos, i).sin(), key[i], key[i + 32]);
+            (key[i], key[i + 32]) = (x1 * c - x2 * s, x1 * s + x2 * c);
+        }
+    };
+    let normed = |key: &mut [f32], gamma: &[f32]| {
+        let inv = (key.iter().map(|x| x * x).sum::<f32>() / 128.0 + 1e-6).sqrt().recip();
+        key.iter_mut().zip(gamma).for_each(|(x, g)| *x *= inv * g);
+    };
+    for j in 0..n / 4 {
+        let mut key: Vec<f32> =
+            (0..128).map(|d| (0..4).map(|m| raw[(4 * j + m) * 128 + d]).sum::<f32>() / 4.0).collect();
+        normed(&mut key, &gamma);
+        rotate(&mut key, 4 * j);
+        let (d, delta) = worst(slot(j), &key);
+        assert!(delta <= 4e-3, "block {j}'s key is off by {delta} at {d}");
+    }
+    let open: Vec<f32> = (0..128).map(|d| raw[160 * 128 + d] + raw[161 * 128 + d]).collect();
+    assert!(worst(slot(40), &open).1 <= 2e-3, "the open block's sum");
+
+    let q = synth_rows(700_001, 1, 512);
+    let q_gamma: Vec<f32> = (0..128).map(|i| 1.0 + 0.5 * synth(800_001 + i)).collect();
+    let (cos, sin) = cos_sin(n - 1, 1);
+    let tables = Tensor::from_vec(table.clone(), (1, blocks), &dev).unwrap();
+    let lens = Tensor::from_vec(vec![n as u32], 1, &dev).unwrap();
+    let cells = ix
+        .select(
+            &Tensor::from_vec(q.clone(), (1, 512), &dev).unwrap(),
+            &Tensor::from_vec(q_gamma.clone(), 128, &dev).unwrap(),
+            (&cos, &sin),
+            &addrs,
+            bs,
+            &tables,
+            &lens,
+            n,
+        )
+        .and_then(|c| c.flatten_all()?.to_vec1::<u32>())
+        .unwrap();
+    let mut scores: Vec<(f32, usize)> = (0..n / 4)
+        .map(|j| {
+            let total = (0..4).map(|h| {
+                let mut head = q[h * 128..][..128].to_vec();
+                normed(&mut head, &q_gamma);
+                rotate(&mut head, n - 1);
+                head.iter().zip(slot(j)).map(|(a, b)| a * b).sum::<f32>().max(0.0)
+            });
+            (total.sum(), j)
+        })
+        .collect();
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    assert!(scores[15].0 - scores[16].0 > 1e-3, "the synthetic scores tie at the cut");
+    let mut best: Vec<usize> = scores[..16].iter().map(|&(_, j)| j).collect();
+    best.sort_unstable();
+    let want: Vec<u32> = best.iter().flat_map(|j| (0..4).map(move |m| (4 * j + m) as u32)).chain([160, 161]).collect();
+    assert_eq!(cells[..want.len()], want[..], "the kept cells");
+
+    // A decode row over listed cells against the reference over those cells alone.
+    let s = Scenario::new(16, 2, 256, 32, vec![(2300, 1)]);
+    let r = run(&s);
+    let listed: Vec<u32> = (0..2301u32).filter(|c| c / 4 % 9 != 0 || *c >= 2300).collect();
+    let [_, _, k_addrs, v_addrs, tables] = &r.pools;
+    let q = Tensor::from_vec(r.q_rows.concat().concat(), (1, 16, 256), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let lens = Tensor::from_vec(vec![2301u32], 1, &dev).unwrap();
+    let cells = Tensor::from_vec([&listed[..], &[0, 0]].concat(), (1, 2047), &dev).unwrap();
+    let out: Vec<f32> =
+        paged_attention(&q, k_addrs, v_addrs, 2, 32, tables, &lens, 2301, 1.0 / 16.0, 1.0, Some(&cells))
+            .and_then(|o| o.to_dtype(DType::F32)?.flatten_all()?.to_vec1())
+            .unwrap();
+    let pick = |rows: &[Vec<Vec<f32>>]| listed.iter().map(|&c| rows[c as usize].clone()).collect::<Vec<_>>();
+    let kept = Run { k: vec![pick(&r.k[0])], v: vec![pick(&r.v[0])], ctx: vec![listed.len() as u32], ..r };
+    let (i, d) = worst(&out, &reference(&s, &kept));
+    assert!(d <= 2.5e-2, "the kept cells' attention is off by {d} at {i}");
 }

@@ -96,12 +96,14 @@ impl Inputs {
 /// It runs fused at one token a row, V = 128 and no emit, as the bool returned says; else the caller applies it.
 pub fn gated_delta_rule_recurrence(
     q: &Tensor, k: &Tensor, v: &Tensor, g: &Tensor, beta: &Tensor, state: &mut Tensor,
-    norm_gate: Option<(&Tensor, &Tensor, f32, bool)>, emits: Emits<'_>,
+    norm_gate: Option<(&Tensor, &Tensor, f32, bool, usize)>, emits: Emits<'_>,
 ) -> Result<(Tensor, bool)> {
     let x = Inputs::of("gated_delta_rule_recurrence", [q, k, v, g, beta])?;
     let vd = x.vd;
     let fused = match norm_gate.filter(|_| x.s == 1 && vd == 128 && emits.is_empty()) {
-        Some((z, w, eps, sigmoid)) => Some((z, w.contiguous()?, eps, sigmoid, z_layout(z, x.bh, vd)?)),
+        Some((z, w, eps, sigmoid, out_vpg)) => {
+            Some((z, w.contiguous()?, eps, sigmoid, z_layout(z, x.bh, vd)?.into_iter().chain([out_vpg])))
+        }
         None => None,
     };
     let (name, bv) =
@@ -116,8 +118,8 @@ pub fn gated_delta_rule_recurrence(
             e.set_buffer(10, Some(&wm.buf), wm.off);
             e.set_bytes(11, eps);
             e.set_bytes(12, &i32::from(*sigmoid));
-            for (i, v) in layout.iter().enumerate() {
-                e.set_bytes(13 + i, &(*v as i32));
+            for (i, v) in layout.clone().enumerate() {
+                e.set_bytes(13 + i, &(v as i32));
             }
         }
         Ok(())
@@ -279,7 +281,9 @@ fn z_layout(z: &Tensor, rows: usize, v_dim: usize) -> Result<[usize; 4]> {
 
 /// y's RMS norm over V, weighted, times its gate z or sigmoid(z): y `(B, S, Hv, V)`, z a `(B, S, G, k·V)` view read
 /// in place, F32, into y's layout.
-pub fn norm_gate(y: &Tensor, z: &Tensor, weight: &Tensor, eps: f32, sigmoid_gate: bool) -> Result<Tensor> {
+pub fn norm_gate(
+    y: &Tensor, z: &Tensor, weight: &Tensor, eps: f32, sigmoid_gate: bool, out_vpg: usize,
+) -> Result<Tensor> {
     let [y, weight] = f32_contiguous("norm_gate", [("y", y), ("weight", weight)])?;
     refuse_if!(z.dtype() != DType::F32, "norm_gate: z must be F32, got {:?}", z.dtype());
     let dims = y.dims();
@@ -303,12 +307,11 @@ pub fn norm_gate(y: &Tensor, z: &Tensor, weight: &Tensor, eps: f32, sigmoid_gate
     let dev = ym.dev;
     let p = pipeline(dev, Family::Gdn, "gdn_norm_gate_kernel")?;
     let (y_out, o) = out(dev, (b_size, s_size, hv, v_dim), DType::F32, "gdn-norm-gate-out")?;
-    let ints = [b_size, s_size, hv, v_dim].map(|v| v as i32);
-    let zl = [z_stride_bt, z_stride_g, z_vpg].map(|v| v as i32);
+    let i = [b_size, s_size, hv, v_dim, z_stride_bt, z_stride_g, z_vpg, out_vpg].map(|v| v as i32);
     launch(dev, &p, "gdn-norm-gate", [s_size, hv, b_size], [32, 1, 1], |e| {
         set_params!(
             e,
-            (&ym, &zm, &wm, &o, ints[0], ints[1], ints[2], ints[3], eps, i32::from(sigmoid_gate), zl[0], zl[1], zl[2])
+            (&ym, &zm, &wm, &o, i[0], i[1], i[2], i[3], eps, i32::from(sigmoid_gate), i[4], i[5], i[6], i[7])
         );
         Ok(())
     })?;
@@ -513,7 +516,7 @@ mod tests {
         Ok(())
     }
 
-    /// Both activations against candle's chain as a host loop; the sigmoid, qwen4exp's, has no other coverage.
+    /// Both activations against candle's chain as a host loop, the sigmoid's rows written in v-per-group order.
     #[test]
     fn norm_gate_matches_a_host_loop_for_both_activations() -> Result<()> {
         let dev = oscar_offload::pools::test_device()?;
@@ -523,14 +526,15 @@ mod tests {
         let z: Vec<f32> = (0..n).map(|i| ((i * 53 % 89) as f32 - 44.0) / 17.0).collect();
         let w: Vec<f32> = (0..v).map(|i| 0.5 + (i as f32) / (v as f32)).collect();
         let t = |x: &[f32]| Tensor::from_vec(x.to_vec(), (b, s, hv, v), &dev);
-        for sigmoid in [false, true] {
-            let got = host(&norm_gate(&t(&y)?, &t(&z)?, &Tensor::new(w.as_slice(), &dev)?, 1e-6, sigmoid)?)?;
+        for (sigmoid, vpg) in [(false, 1), (true, 2)] {
+            let got = host(&norm_gate(&t(&y)?, &t(&z)?, &Tensor::new(w.as_slice(), &dev)?, 1e-6, sigmoid, vpg)?)?;
             for (i, (yr, zr)) in y.chunks(v).zip(z.chunks(v)).enumerate() {
                 let rms = (yr.iter().map(|x| x * x).sum::<f32>() / v as f32 + 1e-6).sqrt();
                 for j in 0..v {
                     let e = (-zr[j]).exp();
                     let want = yr[j] / rms * w[j] * if sigmoid { 1.0 / (1.0 + e) } else { zr[j] / (1.0 + e) };
-                    let (out, tol) = (got[i * v + j], 2e-5 * (1.0 + want.abs()));
+                    let at = i / hv * hv + (i % hv % vpg) * (hv / vpg) + i % hv / vpg;
+                    let (out, tol) = (got[at * v + j], 2e-5 * (1.0 + want.abs()));
                     assert!((out - want).abs() < tol, "sigmoid={sigmoid} row {i} elem {j}: kernel {out} vs {want}");
                 }
             }

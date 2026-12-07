@@ -33,6 +33,8 @@ pub struct GdnProps {
     pub ssm_group_count: usize,
     pub ssm_state_size: usize,
     pub ssm_time_step_rank: usize,
+    /// Sparse attention's index, where the file's attention layers pool their keys.
+    pub index: Option<oscar_kernels::paged::Index>,
 }
 
 /// A block's mixer: Gated DeltaNet, or every `full_attention_interval`th block's gated full attention.
@@ -48,13 +50,27 @@ impl GdnProps {
             m.get(k)?;
         }
         let rope_dim_count = m.usize("rope.dimension_count")?;
+        let rms_norm_eps = m.f64("attention.layer_norm_rms_epsilon")? as f32;
+        let ratio = m.u64_array("attention.compress_ratios").map_or(0, |r| r.into_iter().max().unwrap_or(0)) as usize;
+        let index = match ratio {
+            0 => None,
+            _ => Some(oscar_kernels::paged::Index {
+                heads: m.usize("attention.indexer.head_count")?,
+                len: m.usize("attention.indexer.key_length")?,
+                ratio,
+                top: m.usize("attention.indexer.top_k")? / ratio,
+                rot: rope_dim_count,
+                side: 0,
+                eps: rms_norm_eps,
+            }),
+        };
         Ok(Self {
             head_count: m.usize("attention.head_count")?,
             head_count_kv: m.usize("attention.head_count_kv")?,
             n_layer: crate::declare::trunk(m)?,
             embedding_length: m.usize("embedding_length")?,
             head_dim: m.usize("attention.key_length")?,
-            rms_norm_eps: m.f64("attention.layer_norm_rms_epsilon")? as f32,
+            rms_norm_eps,
             max_seq_len: m.int_or("context_length", 4096) as usize,
             rope_freq_base: m.f64("rope.freq_base")? as f32,
             rope_dim_count,
@@ -65,6 +81,7 @@ impl GdnProps {
             ssm_group_count: m.usize("ssm.group_count")?,
             ssm_state_size: m.usize("ssm.state_size")?,
             ssm_time_step_rank: m.usize("ssm.time_step_rank")?,
+            index,
         })
     }
 
@@ -100,7 +117,7 @@ impl GdnProps {
     ) -> Result<ArchDeclaration> {
         let kv_heads = self.head_count_kv as u64;
         let nextn = crate::declare::nextn(m);
-        crate::declare::build(
+        let mut declaration = crate::declare::build(
             m,
             crate::declare::Decl {
                 blocks: self.n_layer + nextn,
@@ -122,7 +139,9 @@ impl GdnProps {
                 hidden: self.embedding_length,
                 max_seq_len: self.max_seq_len,
             },
-        )
+        )?;
+        declaration.attention.index = self.index.map(|ix| (ix.len as u64, ix.ratio as u64));
+        Ok(declaration)
     }
 
     /// The full-attention layers' MRoPE (GDN uses none).

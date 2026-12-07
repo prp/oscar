@@ -55,6 +55,7 @@ SUBJECTS = {
              "mistralrs-core/src/utils/mod.rs",
              "mistralrs-core/src/pipeline/gguf.rs",
              "mistralrs-core/src/pipeline/paths.rs",
+             "mistralrs-core/src/pipeline/macros.rs",
          ]),
         ("kv-offload-and-recurrent-state",
          "The KV spill seam, and the recurrent-state pool the hybrid models "

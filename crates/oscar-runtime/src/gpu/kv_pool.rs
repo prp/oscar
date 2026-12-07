@@ -254,8 +254,13 @@ mod tests {
     fn blocks_are_taken_addressed_released_shed_and_regrown() -> Result<()> {
         let device = oscar_offload::pools::test_device()?;
         // K 2×4×8×8 and V 2×64×8 bf16: 3,072 bytes a layer, two a block.
-        let rows =
-            |k_offset: usize| LayerRows { k: vec![2, 4, 8, 8], v: vec![2, 64, 8], k_offset, v_offset: k_offset + 1024 };
+        let rows = |k_offset: usize| LayerRows {
+            k: vec![2, 4, 8, 8],
+            v: vec![2, 64, 8],
+            k_offset,
+            v_offset: k_offset + 1024,
+            side: vec![],
+        };
         let layout =
             KvBlockLayout { block_size: 8, dtype: DType::BF16, rows: vec![None, Some(rows(0)), Some(rows(3072))] };
         assert_eq!(layout.block_bytes(), 6144);
@@ -274,7 +279,7 @@ mod tests {
         assert_eq!(pool.live_blocks(), 4);
         assert_ne!(tables[1].1.to_vec1::<i64>()?[4], 0);
         // The sheds and regrows.
-        let rows = LayerRows { k: vec![1, 2, 8, 8], v: vec![1, 16, 8], k_offset: 0, v_offset: 256 };
+        let rows = LayerRows { k: vec![1, 2, 8, 8], v: vec![1, 16, 8], k_offset: 0, v_offset: 256, side: vec![] };
         let layout = KvBlockLayout { block_size: 8, dtype: DType::BF16, rows: vec![Some(rows)] };
         let (live, index) = (6, 9);
         let pool = KvPool::build(&device, &layout, live, index)?;

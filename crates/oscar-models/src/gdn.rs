@@ -5,7 +5,7 @@
 use crate::load::qmatvec_or_matmul;
 use crate::qwen_hybrid::GdnProps;
 use crate::state_slots::{emit_conv_taps, RecurrentState};
-use candle_core::quantized::{GgmlDType, QTensor};
+use candle_core::quantized::{ggml_file::qtensor_from_ggml, QTensor};
 use candle_core::{DType, Device, Result, Tensor};
 use mistralrs_quant::QuantMethod;
 use std::sync::Arc;
@@ -30,6 +30,8 @@ pub struct GatedDeltaNet {
     pub norm_eps: f32,
     pub sigmoid_gate: bool,
     pub out_proj: Arc<dyn QuantMethod>,
+    /// The v heads per k head `out_proj`'s columns interleave, 1 where the file groups them by k head.
+    pub out_vpg: usize,
     pub num_k_heads: usize,
     pub num_v_heads: usize,
     pub head_k_dim: usize,
@@ -92,7 +94,7 @@ impl GatedDeltaNet {
             }
             prepped
         };
-        let norm_gate = (&z, &self.norm_weight_f32, self.norm_eps, self.sigmoid_gate);
+        let norm_gate = (&z, &self.norm_weight_f32, self.norm_eps, self.sigmoid_gate, self.out_vpg);
 
         // Over `gdn::prep`'s F32 q, k, v `(B·Hv, S, D)` and g, β `(B·Hv, S)`; `gated` where the kernel applied `norm_gate`.
         let (num_heads, k_head, v_head) = (self.num_v_heads, self.head_k_dim, self.head_v_dim);
@@ -123,7 +125,8 @@ impl GatedDeltaNet {
             out_bh.reshape((batch_size, num_heads, seq_len, v_head))?.transpose(1, 2)?.contiguous()?
         };
         let y = out.to_dtype(dtype)?;
-        let out_4d = if gated { y } else { gdn::norm_gate(&y, &z, norm_gate.1, norm_gate.2, norm_gate.3)? };
+        let (_, w, eps, sigmoid, out_vpg) = norm_gate;
+        let out_4d = if gated { y } else { gdn::norm_gate(&y, &z, w, eps, sigmoid, out_vpg)? };
         let y = out_4d.reshape((batch_size, seq_len, self.value_dim))?;
         cache.seqlen_offset += seq_len;
 
@@ -231,58 +234,58 @@ pub fn load_gdn_layer<R: std::io::Seek + std::io::Read>(
         );
     }
     let (key_dim, value_dim) = (dims.key_dim(), dims.value_dim());
-    // The regrouped F32 weight dies before its quantised form becomes a projection.
-    let requant = |w: Tensor, dtype: GgmlDType| -> Result<Arc<dyn QuantMethod>> {
-        let q = QTensor::quantize_onto(&w, dtype, device)?;
-        drop(w);
-        crate::load::quant(q)
-    };
-
     let host = Device::Cpu;
-    let qkv_q = ct.tensor(&format!("{prefix}.attn_qkv.weight"), &host)?;
-    let qkvz_dtype = qkv_q.dtype();
-    let qkv = qkv_q.dequantize(&host)?;
-    let expected_qkv_rows = key_dim * 2 + value_dim;
-    if qkv.dim(0)? != expected_qkv_rows || qkv.dim(1)? != hidden_size {
+    let name = |n: &str| format!("{prefix}.{n}.weight");
+    // Two weights of one input as the file ships them, merged `[a | b]` by rows or apart: the tensors and `b`'s
+    // (tensor, row), a `b` of another dtype requantised to `a`'s.
+    type Pair = (Vec<QTensor>, (usize, usize));
+    let pair = |ct: &mut mistralrs_core::gguf::Content<'_, R>, merged: &str, a: &str, b: &str, rows| -> Result<Pair> {
+        if ct.has_tensor(&name(merged)) {
+            return Ok((vec![ct.tensor(&name(merged), &host)?], (0, rows)));
+        }
+        let (a, b) = (ct.tensor(&name(a), &host)?, ct.tensor(&name(b), &host)?);
+        let b = if b.dtype() == a.dtype() { b } else { QTensor::quantize(&b.dequantize(&host)?, a.dtype())? };
+        Ok((vec![a, b], (1, 0)))
+    };
+    // Rows regrouped as the file's bytes: a row is whole blocks, and a second quantisation would add its error again.
+    let regroup = |srcs: &[QTensor], rows: Vec<(usize, usize)>| -> Result<Arc<dyn QuantMethod>> {
+        let dtype = srcs[0].dtype();
+        let row = hidden_size / dtype.block_size() * dtype.type_size();
+        let data = srcs.iter().map(QTensor::data).collect::<Result<Vec<_>>>()?;
+        let bytes: Vec<u8> = rows.iter().flat_map(|&(s, r)| &data[s][r * row..(r + 1) * row]).copied().collect();
+        crate::load::quant(qtensor_from_ggml(dtype, &bytes, vec![rows.len(), hidden_size], device)?)
+    };
+    // The file's v head of k head `kh`'s `g`th, and `n` rows from a (tensor, row).
+    let v_head = |kh: usize, g: usize| if v_reordered { g * num_k_heads + kh } else { kh * v_per_group + g };
+    let span = |(s, at): (usize, usize), n: usize| (at..at + n).map(move |r| (s, r));
+
+    let (qkvz, z_at) = pair(ct, "attn_qkv_gate", "attn_qkv", "attn_gate", key_dim * 2 + value_dim)?;
+    let rows: usize = qkvz.iter().map(|t| t.shape().dims()[0]).sum();
+    if rows != key_dim * 2 + value_dim * 2 || qkvz[0].shape().dims()[1] != hidden_size {
         candle_core::bail!(
-            "{prefix}.attn_qkv.weight shape {:?} disagrees with derived ({expected_qkv_rows}, {hidden_size}). \
+            "{prefix}.attn_qkv and its gate hold {rows} rows of {:?}, not the derived {} of {hidden_size}. \
              Check ssm.state_size / ssm.group_count / ssm.time_step_rank vs the GGUF.",
-            qkv.shape()
+            qkvz[0].shape(),
+            key_dim * 2 + value_dim * 2
         );
     }
-    let z_raw = ct.tensor(&format!("{prefix}.attn_gate.weight"), &host)?.dequantize(&host)?;
-    let q_w = qkv.narrow(0, 0, key_dim)?;
-    let k_w = qkv.narrow(0, key_dim, key_dim)?;
-    let v_w_raw = qkv.narrow(0, key_dim * 2, value_dim)?;
-    let (v_w, z) = if v_reordered {
-        (
-            permute_v_per_group(&v_w_raw, v_per_group, num_k_heads)?,
-            permute_v_per_group(&z_raw, v_per_group, num_k_heads)?,
-        )
-    } else {
-        (v_w_raw, z_raw)
-    };
-    let q_grouped = q_w.reshape((num_k_heads, head_k_dim, hidden_size))?;
-    let k_grouped = k_w.reshape((num_k_heads, head_k_dim, hidden_size))?;
-    let v_grouped = v_w.reshape((num_k_heads, v_per_group * head_v_dim, hidden_size))?;
-    let z_grouped = z.reshape((num_k_heads, v_per_group * head_v_dim, hidden_size))?;
-    let qkvz_out = key_dim * 2 + value_dim * 2;
-    let qkvz_w_f32 = Tensor::cat(&[q_grouped, k_grouped, v_grouped, z_grouped], 1)?
-        .reshape((qkvz_out, hidden_size))?
-        .contiguous()?;
-    let in_proj_qkvz = requant(qkvz_w_f32, qkvz_dtype)?;
+    // Per k head `[q | k | v | z]`, the kernels' one layout.
+    let rows = (0..num_k_heads).flat_map(|kh| {
+        let v = move |(s, at): (usize, usize)| {
+            (0..v_per_group).flat_map(move |g| span((s, at + v_head(kh, g) * head_v_dim), head_v_dim))
+        };
+        let (q, k) = (span((0, kh * head_k_dim), head_k_dim), span((0, key_dim + kh * head_k_dim), head_k_dim));
+        q.chain(k).chain(v((0, key_dim * 2))).chain(v(z_at))
+    });
+    let in_proj_qkvz = regroup(&qkvz, rows.collect())?;
 
     let in_proj_ba = if v_reordered {
-        // b and a come apart in v-per-group order: grouped to `[b | a]` in `attn_qkv`'s dtype, one for the dispatch.
-        let beta_w_raw = ct.tensor(&format!("{prefix}.ssm_beta.weight"), &host)?.dequantize(&host)?;
-        let alpha_w_raw = ct.tensor(&format!("{prefix}.ssm_alpha.weight"), &host)?.dequantize(&host)?;
-        let beta_w = permute_v_per_group(&beta_w_raw, v_per_group, num_k_heads)?;
-        let alpha_w = permute_v_per_group(&alpha_w_raw, v_per_group, num_k_heads)?;
-        let b_grouped = beta_w.reshape((num_k_heads, v_per_group, hidden_size))?;
-        let a_grouped = alpha_w.reshape((num_k_heads, v_per_group, hidden_size))?;
-        let ba_w_f32 =
-            Tensor::cat(&[b_grouped, a_grouped], 1)?.reshape((num_v_heads * 2, hidden_size))?.contiguous()?;
-        requant(ba_w_f32, qkvz_dtype)?
+        // b and a come merged or apart in v-per-group order: per k head `[b | a]`.
+        let (ba, a_at) = pair(ct, "ssm_beta_alpha", "ssm_beta", "ssm_alpha", num_v_heads)?;
+        let rows = (0..num_k_heads).flat_map(|kh| {
+            [(0, 0), a_at].into_iter().flat_map(move |(s, at)| (0..v_per_group).map(move |g| (s, at + v_head(kh, g))))
+        });
+        regroup(&ba, rows.collect())?
     } else {
         // Fused (b | a), already per-group: verbatim.
         let ba_q = ct.tensor(&format!("{prefix}.ssm_ba.weight"), device)?;
@@ -315,21 +318,8 @@ pub fn load_gdn_layer<R: std::io::Seek + std::io::Read>(
     let norm_weight_f32 = norm_weight_f32.to_device_kept(device)?;
     let l2_norm_weight = build_l2_norm_weight(head_dim, device)?;
 
-    let out_proj = if v_reordered {
-        // `ssm_out`'s value_dim columns take the v-per-group permute too, requantised to its dtype.
-        let out_qtensor = ct.tensor(&format!("{prefix}.ssm_out.weight"), &host)?;
-        let out_dtype = out_qtensor.dtype();
-        let out_dequant = out_qtensor.dequantize(&host)?;
-        let out_rows = out_dequant.dim(0)?;
-        let out_permuted = out_dequant
-            .reshape((out_rows, v_per_group, num_k_heads, head_v_dim))?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((out_rows, value_dim))?;
-        requant(out_permuted, out_dtype)?
-    } else {
-        crate::load::quant(ct.tensor(&format!("{prefix}.ssm_out.weight"), device)?)?
-    };
+    // `ssm_out` as the file ships it: the norm gate writes the v heads in its columns' order.
+    let out_proj = crate::load::quant(ct.tensor(&name("ssm_out"), device)?)?;
 
     Ok(GatedDeltaNet {
         in_proj_qkvz,
@@ -341,6 +331,7 @@ pub fn load_gdn_layer<R: std::io::Seek + std::io::Read>(
         norm_eps: rms_norm_eps,
         sigmoid_gate,
         out_proj,
+        out_vpg: if v_reordered { v_per_group } else { 1 },
         num_k_heads,
         num_v_heads,
         head_k_dim,

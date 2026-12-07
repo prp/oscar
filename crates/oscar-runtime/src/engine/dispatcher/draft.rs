@@ -224,14 +224,13 @@ impl OffloadDispatcher {
         let miss_tensor = self.miss_slot(&call)?;
         let routed_2d = route_rows(
             layer,
-            &call.xs,
+            &layer.expert_input(&call.xs)?,
             pools,
             [scr_g, scr_u, scr_d],
             None,
             &topk_ids_2d,
             &topk_weights_2d,
             &miss_tensor,
-            num_tokens,
             None,
         )?;
 

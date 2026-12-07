@@ -349,11 +349,8 @@ impl SchedulePacer {
 /// Waves per command buffer, their slots pinned until it commits; one, as a commit's cost hides under overlapping IO.
 pub const PREFILL_CB_WAVES: usize = 1;
 
-/// A kernel threshold, not a memory decision: under ~256 tokens each routed expert's weights are re-read per token.
-pub const PREFILL_BATCH_TOKENS: u32 = 2048;
-
 /// The wave width: the widest even split fitting `PREFILL_CB_WAVES + 1` waves and a slot in the smallest bank, so
-/// compute overlaps reads; 0 is one wave of the whole layer. A batch's down outputs are summed once after its last
+/// compute overlaps reads; 0 is one wave of the whole layer. A call's down outputs are summed once after its last
 /// wave, in slot order, so the partition moves no bit.
 pub fn prefill_batch(layer_width: u32, wave_capacity: u32) -> u32 {
     let in_flight = PREFILL_CB_WAVES as u32 + 1;

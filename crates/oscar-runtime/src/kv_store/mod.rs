@@ -45,7 +45,7 @@ const STAGING_FLUSH_BOUND: Duration = Duration::from_secs(30);
 struct StoreKey {
     version: u32,
     block_size: usize,
-    /// (layer, K row, V row) per KV-bearing layer.
+    /// (layer, K row, V row) per KV-bearing layer, then (layer, index row, nothing) where it has one.
     layers: Vec<(usize, TensorGeom, TensorGeom)>,
     /// Chain hash of a fixed token pattern: fingerprints the hash function.
     hash_probe: u64,
@@ -707,6 +707,16 @@ impl PagedKvStore for PagedBlockStore {
             }
             offset += (kn + vn) as usize;
             layers.push((i, kg, vg));
+            // A layer's index row is an entry of its own, with no second row.
+            if !rows.side.is_empty() {
+                let (Ok(sg), Ok(none)) =
+                    (TensorGeom::new(rows.side.clone(), layout.dtype), TensorGeom::new(vec![0], layout.dtype))
+                else {
+                    return refuse(format!("unsupported KV dtype at layer {i}"));
+                };
+                offset += sg.nbytes().expect("a dtype `new` took") as usize;
+                layers.push((i, sg, none));
+            }
         }
         if layers.is_empty() {
             return refuse("no KV-bearing layers found at bind".into());

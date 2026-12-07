@@ -362,9 +362,6 @@ impl ExpertPool {
             self.pool_bytes() as f64 / crate::machine::GB
         );
         assert!(self.launch.set(launch).is_ok(), "the expert pool is launched once");
-        let min_cap = self.min_bank_allocatable(false);
-        let wave_k = policy::prefill_batch(self.num_experts as u32, min_cap);
-        crate::detail!(target: "oscar::experts", "prefill partition tokens={} wave_k={wave_k} min_bank={min_cap}", policy::PREFILL_BATCH_TOKENS);
         Ok(())
     }
 
@@ -754,11 +751,11 @@ impl ExpertPool {
         self.banks.values().for_each(|b| b.pool().attach(queue));
     }
 
-    /// The smallest bank's claimable slots: a wave's ceiling without loans, which no phase's may move, the run-ahead's
+    /// The smallest claimable slots of a layer's banks, or the pool's: a wave's ceiling without loans, the run-ahead's
     /// with them. A bank with none is left out, else "nothing fits" would disable a mandatory rotation.
-    pub fn min_bank_allocatable(&self, with_loans: bool) -> u32 {
-        let min = self.banks.values().map(|b| b.claimable(with_loans)).filter(|&c| c > 0).min().unwrap_or(0);
-        min.min(u32::MAX as usize) as u32
+    pub fn claimable(&self, layer: Option<usize>, with_loans: bool) -> usize {
+        let banks = layer.map_or_else(|| self.banks.values().collect(), |l| self.banks_for(l).to_vec());
+        banks.iter().map(|b| b.claimable(with_loans)).filter(|&c| c > 0).min().unwrap_or(0)
     }
 
     /// Present slots' bytes, as the machine holds them.

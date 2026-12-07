@@ -457,10 +457,13 @@ constant bool use_partitioning [[function_constant(10)]];
 constant bool use_alibi [[function_constant(20)]];
 constant bool use_fp8_scales [[function_constant(30)]];
 constant bool use_sinks [[function_constant(40)]];
+constant bool use_cells [[function_constant(60)]];
 
 // Group decode kernel: one query row per sequence, the GQA group as the threadgroup, simdgroup g
 // query head kv_head * group + g, all walking the same blocks (MLX's sdpa_vector_2pass_1 shape on
 // the block table). The grid is (kv_heads, seqs, splits); a split owns `windows_per_split` blocks.
+// With `cells`, a row attends to the cells its list names in place of its first `context_lens` ones: whole runs of
+// LIST_RUN consecutive cells and the context's last, shorter run, sparse attention's kept blocks.
 template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
           int NUM_SIMD_LANES, int PARTITION_SIZE = 0>
 [[kernel]] void paged_attention_group(
@@ -497,6 +500,9 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
     const device float *sinks
     [[buffer(18), function_constant(use_sinks)]], // [num_heads]
     const constant int &windows_per_split [[buffer(20)]],
+    device const uint32_t *cells
+    [[buffer(21), function_constant(use_cells)]], // [num_seqs, cells_stride]
+    const constant int &cells_stride [[buffer(22)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -504,6 +510,7 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
     uint simd_tid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr bool USE_PARTITIONING = PARTITION_SIZE > 0;
+  constexpr int LIST_RUN = 4;
   static_assert(BLOCK_SIZE <= NUM_SIMD_LANES,
                 "a simdgroup scores a whole block per iteration");
   // Score geometry: THREAD_GROUP_SIZE lanes share one token, each holding
@@ -524,6 +531,9 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
   constexpr int NUM_ROWS_PER_ITER = NUM_SIMD_LANES / NUM_V_VECS_PER_ROW;
   constexpr int NUM_ROWS_PER_THREAD =
       DIVIDE_ROUND_UP(HEAD_SIZE, NUM_ROWS_PER_ITER);
+  static_assert(V_VEC_SIZE % LIST_RUN == 0 && BLOCK_SIZE % LIST_RUN == 0,
+                "a lane's value slice is whole listed runs");
+  using Run_vec = typename Vec<CACHE_T, LIST_RUN>::Type;
 
   // A threadgroup holds one KV head's query heads, or a run of them where the group is split over threadgroups.
   const int seq_idx = threadgroup_position_in_grid.y;
@@ -535,7 +545,13 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
   const int kv_head_idx = head_idx / (num_heads / num_kv_heads);
   const int lane = simd_lid;
 
-  const int ctx_len = int(context_lens[seq_idx]);
+  // Listed, the context is the list's set entries and a token index an index into it.
+  const device uint32_t *list =
+      use_cells ? cells + int64_t(seq_idx) * cells_stride : nullptr;
+  const int ctx_len =
+      use_cells ? cells_stride - (LIST_RUN - 1) +
+                      int(context_lens[seq_idx]) % LIST_RUN
+                : int(context_lens[seq_idx]);
   const int seq_blocks = DIVIDE_ROUND_UP(ctx_len, BLOCK_SIZE);
   // [b0, b1) is the block range this threadgroup reduces over.
   const int b0 = USE_PARTITIONING ? split_idx * windows_per_split : 0;
@@ -602,15 +618,17 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
   }
 
   for (int block_idx = b0; block_idx < b1; block_idx++) {
-    const int64_t physical_block_number =
-        static_cast<int64_t>(block_table[block_idx]);
     const int token_idx = block_idx * BLOCK_SIZE + token_in_block;
+    const bool masked = token_idx >= ctx_len;
+    const int cell = !use_cells ? token_idx : masked ? 0 : int(list[token_idx]);
+    const int64_t physical_block_number =
+        static_cast<int64_t>(block_table[cell / BLOCK_SIZE]);
 
     // Score phase: this lane's token against this simdgroup's head, the key streamed chunk by chunk into the dot — no
     // key array lives in registers, which is what lets enough simdgroups share a core to hide the loads.
     const device CACHE_T *k_ptr =
         (const device CACHE_T *)k_addrs[physical_block_number] +
-        kv_head_idx * kv_head_stride + token_in_block * x;
+        kv_head_idx * kv_head_stride + (cell % BLOCK_SIZE) * x;
     using A_vec = typename FloatVec<K_vec>::Type;
     A_vec qk_vec = {};
 #pragma unroll
@@ -638,7 +656,6 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
       qk = tanh(qk / softcapping) * softcapping;
     }
     qk += (alibi_slope != 0) ? alibi_slope * (token_idx - ctx_len + 1) : 0;
-    const bool masked = token_idx >= ctx_len;
 
     // The block's online-softmax step, in registers: the block max, the
     // rescale of the running state, this block's probabilities.
@@ -663,10 +680,17 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
 
     // Value phase. Slots past the context in the last block may hold anything (NaN included) against a zero
     // probability, so they are dropped explicitly.
-    const device CACHE_T *v_ptr =
-        (const device CACHE_T *)v_addrs[physical_block_number] +
-        kv_head_idx * kv_head_stride + v_tok0;
     const int visible = ctx_len - (block_idx * BLOCK_SIZE + v_tok0);
+    // Each of the slice's runs starts at its own cell; unlisted, the slice is one run of the block.
+    const device CACHE_T *v_runs[V_VEC_SIZE / LIST_RUN];
+#pragma unroll
+    for (int r = 0; r < V_VEC_SIZE / LIST_RUN; r++) {
+      const int first = block_idx * BLOCK_SIZE + v_tok0 + r * LIST_RUN;
+      const int at = !use_cells ? first : first < ctx_len ? int(list[first]) : 0;
+      v_runs[r] = (const device CACHE_T *)v_addrs[block_table[at / BLOCK_SIZE]] +
+                  kv_head_idx * kv_head_stride + at % BLOCK_SIZE;
+    }
+    const device CACHE_T *v_ptr = v_runs[0];
     const bool clip = block_idx == last_ctx_block && visible < V_VEC_SIZE;
 #pragma unroll
     for (int i = 0; i < NUM_ROWS_PER_THREAD; i++) {
@@ -677,6 +701,13 @@ template <typename T, typename CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
           V_quant_vec v_quant_vec = *reinterpret_cast<const device V_quant_vec *>(
               v_ptr + row_idx * BLOCK_SIZE);
           v_vec = fp8_convert<V_vec, V_quant_vec>(v_quant_vec, *v_scale);
+        } else if (use_cells) {
+#pragma unroll
+          for (int r = 0; r < V_VEC_SIZE / LIST_RUN; r++) {
+            reinterpret_cast<thread Run_vec *>(&v_vec)[r] =
+                *reinterpret_cast<const device Run_vec *>(v_runs[r] +
+                                                          row_idx * BLOCK_SIZE);
+          }
         } else {
           v_vec = *reinterpret_cast<const device V_vec *>(v_ptr +
                                                           row_idx * BLOCK_SIZE);
@@ -1368,6 +1399,8 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
       const constant int &kv_head_stride [[buffer(17)]],                       \
       const device float *sinks [[buffer(18), function_constant(use_sinks)]],  \
       const constant int &windows_per_split [[buffer(20)]],                    \
+      device const uint32_t *cells [[buffer(21), function_constant(use_cells)]], \
+      const constant int &cells_stride [[buffer(22)]],                         \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
       uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \
@@ -1655,3 +1688,204 @@ template <typename T>
 instantiate_gather_kv_cache(float);
 instantiate_gather_kv_cache(bfloat16_t);
 instantiate_gather_kv_cache(half);
+
+// Sparse attention's index. A layer's side row holds one F16 key of L elements a block of `ratio` tokens: the
+// running sum of its members' raw keys while open, and once its last member is written their mean, RMS-normed
+// and rotated to the first member's position. A slot is at `addrs[block] + side`, `block_size / ratio` a block.
+inline device half *qsa_slot(const device uint64_t *addrs, int64_t side, int64_t block, int slot, int L) {
+  return (device half *)(addrs[block] + side) + slot * L;
+}
+
+// The slots a call's rows touch, one threadgroup (one simdgroup) a row: the row that ends its slot's run in this
+// call sums the run, over the slot's earlier partial sum, and stores it or the finished key.
+[[kernel]] void qsa_pool(
+    const device float *raw [[buffer(0)]],    // [rows, stride]: a row's raw key its first L elements
+    const device float *gamma [[buffer(1)]],  // [L]
+    const device float *cos_t [[buffer(2)]],  // [rows, rot / 2]
+    const device float *sin_t [[buffer(3)]],
+    const device float *back [[buffer(4)]],   // [2, rot / 2]: cos and sin of ratio - 1 positions
+    const device uint64_t *addrs [[buffer(5)]],
+    const device int64_t *slots [[buffer(6)]],  // [rows]: block * block_size + offset, negative a pad
+    const device uint32_t *lens [[buffer(7)]],  // [rows]: visible keys, 0 a pad
+    const constant int &q_len [[buffer(8)]],    // rows a sequence
+    const constant int &stride [[buffer(9)]],
+    const constant int &L [[buffer(10)]],
+    const constant int &rot [[buffer(11)]],
+    const constant int &ratio [[buffer(12)]],
+    const constant int &block_size [[buffer(13)]],
+    const constant int64_t &side [[buffer(14)]],
+    const constant float &eps [[buffer(15)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]]) {
+  const int len = int(lens[row]);
+  if (len == 0 || slots[row] < 0) return;
+  const int member = (len - 1) % ratio;
+  const bool last_in_call = (row + 1) % q_len == 0 || lens[row + 1] != uint(len + 1);
+  if (member != ratio - 1 && !last_in_call) return;
+  int run = 0;
+  while (run < member && (row - run) % q_len != 0 && lens[row - run - 1] + 1 == lens[row - run]) run++;
+  device half *slot = qsa_slot(addrs, side, slots[row] / block_size, int(slots[row] % block_size) / ratio, L);
+  float acc[8];
+  float ss = 0.f;
+  const int mine = L / nt;
+  for (int k = 0; k < mine; k++) {
+    const int d = tid + k * nt;
+    float sum = run < member ? float(slot[d]) : 0.f;
+    for (int j = run; j >= 0; j--) sum += raw[int64_t(row - j) * stride + d];
+    acc[k] = sum;
+    ss += (sum / float(ratio)) * (sum / float(ratio));
+  }
+  if (member != ratio - 1) {
+    for (int k = 0; k < mine; k++) slot[tid + k * nt] = half(acc[k]);
+    return;
+  }
+  const float inv = rsqrt(simd_sum(ss) / float(L) + eps);
+  for (int k = 0; k < mine; k++) acc[k] = acc[k] / float(ratio) * inv * gamma[tid + k * nt];
+  // The first member's angle is this row's less ratio - 1 positions; the pair (i, i + rot / 2) is one thread's.
+  const int half_rot = rot / 2;
+  const float cr = cos_t[int64_t(row) * half_rot + tid], sr = sin_t[int64_t(row) * half_rot + tid];
+  const float cb = back[tid], sb = back[half_rot + tid];
+  const float c = cr * cb + sr * sb, sn = sr * cb - cr * sb;
+  const float x1 = acc[0], x2 = acc[1];
+  acc[0] = x1 * c - x2 * sn;
+  acc[1] = x1 * sn + x2 * c;
+  for (int k = 0; k < mine; k++) slot[tid + k * nt] = half(acc[k]);
+}
+
+// A decode row's block scores: a threadgroup norms and rotates the query's heads (a simdgroup a head), then each
+// simdgroup scores one complete block, the heads' rectified dots summed. The grid is `groups` threadgroups a row.
+[[kernel]] void qsa_score(
+    const device float *q [[buffer(0)]],      // [rows, stride]: heads x L
+    const device float *gamma [[buffer(1)]],  // [L]
+    const device float *cos_t [[buffer(2)]],  // [rows, rot / 2]
+    const device float *sin_t [[buffer(3)]],
+    const device uint64_t *addrs [[buffer(4)]],
+    const device uint32_t *block_tables [[buffer(5)]],  // [rows, max_blocks]
+    const device uint32_t *lens [[buffer(6)]],          // [rows]
+    device float *scores [[buffer(7)]],                 // [rows, groups * simdgroups]
+    const constant int &stride [[buffer(8)]],
+    const constant int &heads [[buffer(9)]],
+    const constant int &L [[buffer(10)]],
+    const constant int &rot [[buffer(11)]],
+    const constant int &ratio [[buffer(12)]],
+    const constant int &block_size [[buffer(13)]],
+    const constant int &max_blocks [[buffer(14)]],
+    const constant int &groups [[buffer(15)]],
+    const constant int64_t &side [[buffer(16)]],
+    const constant float &eps [[buffer(17)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float qn[1024];
+  const int row = gid / groups;
+  const int per_group = nt / 32;
+  const int j = (gid % groups) * per_group + sg;
+  const int pools = int(lens[row]) / ratio;
+  if (int(gid % groups) * per_group >= pools) return;
+  if (int(sg) < heads) {
+    const int half_rot = rot / 2;
+    const device float *qh = q + int64_t(row) * stride + sg * L;
+    float vals[8];
+    float ss = 0.f;
+    for (int k = 0; k < L / 32; k++) {
+      vals[k] = qh[lane + k * 32];
+      ss += vals[k] * vals[k];
+    }
+    const float inv = rsqrt(simd_sum(ss) / float(L) + eps);
+    for (int k = 0; k < L / 32; k++) vals[k] = vals[k] * inv * gamma[lane + k * 32];
+    const float c = cos_t[int64_t(row) * half_rot + lane], sn = sin_t[int64_t(row) * half_rot + lane];
+    const float x1 = vals[0], x2 = vals[1];
+    vals[0] = x1 * c - x2 * sn;
+    vals[1] = x1 * sn + x2 * c;
+    for (int k = 0; k < L / 32; k++) qn[sg * L + lane + k * 32] = vals[k];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (j >= pools) return;
+  const int per_block = block_size / ratio;
+  const device uint32_t *table = block_tables + int64_t(row) * max_blocks;
+  const device half *key = qsa_slot(addrs, side, table[j / per_block], j % per_block, L);
+  float total = 0.f;
+  for (int h = 0; h < heads; h++) {
+    float dot = 0.f;
+    for (int d = lane; d < L; d += 32) dot += qn[h * L + d] * float(key[d]);
+    total += max(simd_sum(dot), 0.f);
+  }
+  if (lane == 0) scores[int64_t(row) * groups * per_group + j] = total > 0.f ? total : 0.f;
+}
+
+// A decode row's kept cells, one threadgroup a row: the `top` best blocks by a radix select on the scores' bits (a
+// non-negative float orders as its bits do; ties to the lowest block), their cells in ascending order, then the open
+// block's.
+[[kernel]] void qsa_select(
+    const device float *scores [[buffer(0)]],   // [rows, width]
+    const device uint32_t *lens [[buffer(1)]],  // [rows]
+    device uint32_t *cells [[buffer(2)]],       // [rows, top * ratio + ratio - 1]
+    const constant int &width [[buffer(3)]],
+    const constant int &ratio [[buffer(4)]],
+    const constant int &top [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint hist[128];
+  threadgroup uint above[32];
+  threadgroup uint equal[32];
+  const int len = int(lens[row]);
+  const int pools = len / ratio;
+  const int chunk = (pools + int(nt) - 1) / int(nt);
+  const int j0 = min(int(tid) * chunk, pools), j1 = min(j0 + chunk, pools);
+  const device float *score = scores + int64_t(row) * width;
+  if (tid < 128) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // The top-th largest score's bits, a nibble a round; `need` of the blocks at that score are kept.
+  uint cut = 0u, need = uint(top);
+  for (int round = 0; round < 8; round++) {
+    const int shift = 28 - 4 * round;
+    uint local[16] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    for (int j = j0; j < j1; j++) {
+      const uint bits = as_type<uint>(score[j]);
+      if (round == 0 || (bits >> (shift + 4)) == (cut >> (shift + 4))) local[(bits >> shift) & 15u]++;
+    }
+    for (int b = 0; b < 16; b++) {
+      if (local[b] != 0u) atomic_fetch_add_explicit(&hist[round * 16 + b], local[b], memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint over = 0u;
+    int nibble = 15;
+    for (; nibble > 0; nibble--) {
+      const uint n = atomic_load_explicit(&hist[round * 16 + nibble], memory_order_relaxed);
+      if (over + n >= need) break;
+      over += n;
+    }
+    need -= over;
+    cut |= uint(nibble) << shift;
+  }
+  uint over = 0u, same = 0u;
+  for (int j = j0; j < j1; j++) {
+    const uint bits = as_type<uint>(score[j]);
+    over += bits > cut ? 1u : 0u;
+    same += bits == cut ? 1u : 0u;
+  }
+  // The kept blocks before this thread's: its simdgroup's earlier lanes', then the earlier simdgroups'.
+  uint at = simd_prefix_exclusive_sum(over), same_before = simd_prefix_exclusive_sum(same);
+  above[sg] = simd_sum(over);
+  equal[sg] = simd_sum(same);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint g = 0; g < sg; g++) {
+    at += above[g];
+    same_before += equal[g];
+  }
+  at += min(same_before, need);
+  device uint32_t *out = cells + int64_t(row) * (top * ratio + ratio - 1);
+  for (int j = j0; j < j1; j++) {
+    const uint bits = as_type<uint>(score[j]);
+    if (bits > cut || (bits == cut && same_before++ < need)) {
+      for (int k = 0; k < ratio; k++) out[at * ratio + k] = uint(j * ratio + k);
+      at++;
+    }
+  }
+  if (int(tid) < len - pools * ratio) out[top * ratio + tid] = uint(pools * ratio + tid);
+}
